@@ -137,6 +137,7 @@ func flat(i: Int, series: Array<Series>, dots: Bool, hover: Option<Float>) -> It
     let! lx = left + 10.0
     for Indexed(let k, let s) in series.enumerate() {
       let color = colors.get(k % colors.size())
+      shapes.append!(box(lx - 4.0, top + 1.0, 22.0 + s.name.chars().size().toFloat() * 6.2, 17.0, 0xFFFFFFE6, radius: 3.0))
       shapes.append!(box(lx, top + 8.0, 10.0, 3.0, color))
       labels.append!(Label(lx + 14.0, top + 2.0, s.name, color: color, size: 11.0))
       lx += 24.0 + s.name.chars().size().toFloat() * 6.6

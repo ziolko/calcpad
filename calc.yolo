@@ -681,7 +681,7 @@ func call(n: String, a: Array<Tensor>) -> Result<Tensor, String> {
     }
     "outer" => {
       two(n, a)?
-      Ok(outer(a.get(0), a.get(1)))
+      outer(a.get(0), a.get(1))
     }
     "cross" => {
       two(n, a)?

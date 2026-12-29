@@ -17,6 +17,11 @@ func count(shape: Array<Int>) -> Int {
   n
 }
 
+// The most numbers one value may have, and the most multiplications one product may take:
+// enough for any sheet, few enough that no line keeps the calculation busy for long.
+let mostNumbers = 5000000
+let mostWork = 50000000
+
 pub func shapeText(shape: Array<Int>) -> String {
   if shape.size() == 0 { "number" } else { shape.map(d => "${d}").join("×") }
 }
@@ -76,6 +81,7 @@ pub func zipWith(a: Tensor, b: Tensor, f: (Float, Float) -> Float) -> Result<Ten
         ensure(z.left == z.right || z.left == 1 || z.right == 1, "shapes ${shapeText(a.shape)} and ${shapeText(b.shape)} do not match")?
         shape.append!(z.left.max(z.right))
       }
+      ensure(count(shape) <= mostNumbers, "${shapeText(shape)} is too large to work out here")?
       let ta = strides(sa)
       let tb = strides(sb)
       let data = Array.generate(count(shape), i => {
@@ -113,6 +119,7 @@ pub func matmul(a: Tensor, b: Tensor) -> Result<Tensor, String> {
   ensure(k == b.shape.get(0), "@ needs the last size of the left (${shapeText(a.shape)}) to equal the first of the right (${shapeText(b.shape)})")?
   let shape = a.shape.slice(0, a.rank() - 1).concat(b.shape.slice(1, b.rank()))
   let n = count(b.shape) / k
+  ensure(count(shape) * k <= mostWork, "${shapeText(a.shape)} @ ${shapeText(b.shape)} is too large to work out here")?
   let data = Array.generate(count(shape), at => {
     let i = at / n
     let j = at % n
@@ -180,8 +187,9 @@ pub func reduce(t: Tensor, axis: Int, f: (Array<Float>) -> Float) -> Result<Tens
 }
 
 // Every pair of elements multiplied: the shape of a, then that of b.
-pub func outer(a: Tensor, b: Tensor) -> Tensor {
-  Tensor(a.shape.concat(b.shape), a.data.flatMap(x => b.data.map(y => x * y)))
+pub func outer(a: Tensor, b: Tensor) -> Result<Tensor, String> {
+  ensure(a.data.size() * b.data.size() <= mostNumbers, "the outer product is too large to work out here")?
+  Ok(Tensor(a.shape.concat(b.shape), a.data.flatMap(x => b.data.map(y => x * y))))
 }
 
 pub func cross(a: Tensor, b: Tensor) -> Result<Tensor, String> {
@@ -241,6 +249,7 @@ func place(i: Int, d: Int) -> Int { (if i < 0 { i + d } else { i }).clamp(0, d) 
 
 func square(t: Tensor, what: String) -> Result<Int, String> {
   ensure(t.rank() == 2 && t.shape.get(0) == t.shape.get(1), "${what} needs a square matrix, not ${shapeText(t.shape)}")?
+  ensure(t.shape.get(0) <= 400, "${what} of ${shapeText(t.shape)} is too large to work out here")?
   Ok(t.shape.get(0))
 }
 
@@ -310,6 +319,7 @@ pub func inverse(t: Tensor) -> Result<Tensor, String> {
 // The rank of a matrix: how many of its rows are independent.
 pub func matrixRank(t: Tensor) -> Result<Int, String> {
   ensure(t.rank() == 2, "rank needs a matrix, not ${shapeText(t.shape)}")?
+  ensure(t.shape.get(0) * t.shape.get(1) <= 160000, "rank of ${shapeText(t.shape)} is too large to work out here")?
   let rows = t.shape.get(0)
   let cols = t.shape.get(1)
   let! m = t.data
