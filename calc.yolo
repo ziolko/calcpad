@@ -1,0 +1,1027 @@
+// The little language: one calculation, named constant or function a line.
+// Every value is a tensor: a number, a vector [1, 2], a matrix [1, 2; 3, 4], or more axes.
+import std/math
+import std/unicode
+import number.{show}
+import chart.{Chart, Series, Grid, Lines, Dots, Surface}
+import tensor.{Tensor, Pick, One, Span, scalar, vector, zipWith, stack, matmul, permute, transpose, reshape, filled, eye, reduce, outer, cross, pick, det, inverse, matrixRank, shapeText}
+
+pub enum Outcome {
+  Blank
+  Value(Tensor)
+  Defined(String, Tensor)
+  Function(String, Array<String>)
+  Plotted(Chart)
+  Failed(String)
+}
+
+enum Token {
+  Ref(Int)          // $: the last result; $3: the result of line 3
+  Num(Float)
+  Name(String)
+  Sym(Char)
+}
+
+// A function the person declared: f(x, y) = x * y. Its body sees the names above it.
+struct UserFunc {
+  name: String
+  params: Array<String>
+  body: Array<Token>
+  names: Map<String, Tensor>
+  ans: Option<Tensor>
+  sum: Float
+  results: Map<Int, Tensor>
+  line: Int
+}
+
+// What the lines above a line have given it.
+struct Scope {
+  names: Map<String, Tensor>
+  funcs: Array<UserFunc> = []
+  ans: Option<Tensor> = None
+  sum: Float = 0.0
+  results: Map<Int, Tensor> = [:]   // the result of each line, by its number from 1: $1
+  line: Int = 0                     // the number of the line being worked out
+}
+
+let constants: Map<String, Tensor> = ["pi": scalar(math.pi), "e": scalar(math.e), "tau": scalar(2.0 * math.pi)]
+
+// Functions of one number, applied to every element.
+let elementwise: Array<String> = [
+  "sqrt", "cbrt", "abs", "round", "floor", "ceil", "ln", "log", "log2", "exp",
+  "sin", "cos", "tan", "asin", "acos", "atan", "sign",
+]
+
+let functions: Array<String> = elementwise.concat([
+  "min", "max", "pow", "avg", "mean", "sum", "prod",
+  "transpose", "det", "inv", "solve", "trace", "diag", "eye", "zeros", "ones", "fill", "range", "linspace",
+  "reshape", "flatten", "permute", "outer", "cross", "dot", "norm", "shape", "size", "ndim", "rank",
+])
+
+// The outcome of every line of the text, in order.
+pub func evaluate(text: String) -> Array<Outcome> {
+  let! scope = Scope(constants)
+  let! where: Map<String, Int> = [:]
+  let! out: Array<Outcome> = []
+  for Indexed(let i, let raw) in text.split("\n").enumerate() {
+    let line = raw.replace("\r", "")
+    let toks = tokenize(line)
+    scope = Scope(...scope, line: i + 1)
+    let outcome = evalLine(toks, scope, where)
+    match outcome {
+      Value(let v) => { scope = Scope(...scope, ans: Some(v), sum: if v.isScalar() { scope.sum + v.first() } else { scope.sum }, results: scope.results.set(i + 1, v)) }
+      Defined(let n, let v) => {
+        scope = Scope(...scope, names: scope.names.set(n, v), ans: Some(v), results: scope.results.set(i + 1, v))
+        where.set!(n, i + 1)
+      }
+      Function(let n, let params) => {
+        let body = header(toks.getOr([])).map(h => h.body) ?? []
+        scope = Scope(...scope, funcs: scope.funcs.append(UserFunc(n, params, body, scope.names, scope.ans, scope.sum, scope.results, scope.line)))
+        where.set!(n, i + 1)
+      }
+      Blank => if line.trim() == "" { scope = Scope(...scope, sum: 0.0) }
+      Failed(_) | Plotted(_) => {}
+    }
+    out.append!(outcome)
+  }
+  out
+}
+
+// The head of a function's declaration: name(a, b) = body.
+struct Header {
+  name: String
+  params: Array<String>
+  body: Array<Token>
+}
+
+func header(toks: Array<Token>) -> Option<Header> {
+  let name = if toks == [Name(let n), Sym('('), ..] { n } else { return None }
+  let! params: Array<String> = []
+  let! i = 2
+  if toks.at(i) == Some(Sym(')')) {
+    i += 1
+  } else {
+    while true {
+      match toks.at(i), toks.at(i + 1) {
+        Some(Name(let p)), Some(Sym(',')) => {
+          params.append!(p)
+          i += 2
+        }
+        Some(Name(let p)), Some(Sym(')')) => {
+          params.append!(p)
+          i += 2
+          return if toks.at(i) == Some(Sym('=')) { Some(Header(name, params, toks.slice(i + 1, toks.size()))) } else { None }
+        }
+        _, _ => return None
+      }
+    }
+  }
+  if toks.at(i) == Some(Sym('=')) { Some(Header(name, params, toks.slice(i + 1, toks.size()))) } else { None }
+}
+
+let charts: Array<String> = ["plot", "scatter", "plot3"]
+
+func builtin(n: String) -> Bool {
+  charts.contains(n) || constants.contains(n) || functions.contains(n) || n == "ans" || n == "mod"
+}
+
+func evalLine(tokens: Result<Array<Token>, String>, scope: Scope, where: Map<String, Int>) -> Outcome {
+  match tokens {
+    Err(let why) => Failed(why)
+    Ok(let toks) => match toks {
+      [] => Blank
+      [Name(let n), Sym('='), ..let rest] => define(n, rest, scope, where)
+      [Name(let n), Sym('('), ..] when charts.contains(n) => match chart(n, toks, scope) {
+        Ok(let c) => Plotted(c)
+        Err(let why) => Failed(why)
+      }
+      _ => match header(toks) {
+        Some(let h) => declare(h, scope, where)
+        None => match run(toks, scope, false) {
+          Ok(let v) => Value(v)
+          Err(let why) => Failed(why)
+        }
+      }
+    }
+  }
+}
+
+func taken(n: String, where: Map<String, Int>) -> Option<String> {
+  match {
+    when builtin(n) => Some("${n} is a built-in name")
+    when where.contains(n) => Some("${n} is already defined on line ${where.get(n, default: 0)}")
+    _ => None
+  }
+}
+
+func define(n: String, rest: Array<Token>, scope: Scope, where: Map<String, Int>) -> Outcome {
+  if taken(n, where) == Some(let why) { return Failed(why) }
+  if rest.size() == 0 { return Failed("a value is missing after =") }
+  match run(rest, scope, false) {
+    Ok(let v) => Defined(n, v)
+    Err(let why) => Failed(why)
+  }
+}
+
+func declare(h: Header, scope: Scope, where: Map<String, Int>) -> Outcome {
+  if taken(h.name, where) == Some(let why) { return Failed(why) }
+  if h.body.size() == 0 { return Failed("the body is missing after =") }
+  let! names = scope.names
+  for Indexed(let i, let p) in h.params.enumerate() {
+    if functions.contains(p) || p == "ans" || p == "mod" { return Failed("${p} cannot be a parameter") }
+    if h.params.slice(0, i).contains(p) { return Failed("${p} is twice among the parameters") }
+    names.set!(p, scalar(1.0))
+  }
+  // A trial run, to tell of unknown names and mistakes of writing now. What the values
+  // themselves would do wrong (shapes, division by zero) is not known before a call.
+  match run(h.body, Scope(...scope, names: names), true) {
+    Ok(_) => Function(h.name, h.params)
+    Err(let why) => Failed(why)
+  }
+}
+
+func run(toks: Array<Token>, scope: Scope, trial: Bool) -> Result<Tensor, String> {
+  let! p = Parser(toks, scope: scope, trial: trial)
+  let v = p.expr!()?
+  match p.peek() {
+    None => Ok(v)
+    Some(let t) => Err("unexpected ${describe(t)}")
+  }
+}
+
+func describe(t: Token) -> String {
+  match t {
+    Ref(0) => "$"
+    Ref(let n) => "$${n}"
+    Num(_) => "number"
+    Name(let n) => n
+    Sym('…') => ".."
+    Sym(let c) => "${c}"
+  }
+}
+
+// A character a name may have: a letter of any alphabet with capitals and small ones
+// (kąt, łuk, α, Δx), or _. Digits may follow the first.
+func letter(c: Char) -> Bool {
+  c.isAsciiLetter() || c == '_' || (c.toInt() >= 128 && unicode.isCased(c))
+}
+
+func tokenize(line: String) -> Result<Array<Token>, String> {
+  let cs = line.chars()
+  let! out: Array<Token> = []
+  let! i = 0
+  while i < cs.size() {
+    let c = cs.get(i)
+    let next = cs.at(i + 1) ?? ' '
+    match {
+      when c == '#' || (c == '/' && next == '/') => { i = cs.size() }
+      when c == ' ' || c == '\t' => { i += 1 }
+      when c == '$' => {
+        let start = i + 1
+        i += 1
+        while i < cs.size() && cs.get(i).isAsciiDigit() { i += 1 }
+        out.append!(Ref(if i == start { 0 } else { String.fromChars(cs.slice(start, i)).toInt() ?? -1 }))
+      }
+      when c.isAsciiDigit() || (c == '.' && next.isAsciiDigit()) => {
+        let start = i
+        while i < cs.size() && (cs.get(i).isAsciiDigit() || (cs.get(i) == '.' && (cs.at(i + 1) ?? ' ') != '.') || cs.get(i) == '_') { i += 1 }
+        let e = cs.at(i) ?? ' '
+        let e1 = cs.at(i + 1) ?? ' '
+        let e2 = cs.at(i + 2) ?? ' '
+        if (e == 'e' || e == 'E') && (e1.isAsciiDigit() || ((e1 == '-' || e1 == '+') && e2.isAsciiDigit())) {
+          i += 2
+          while i < cs.size() && cs.get(i).isAsciiDigit() { i += 1 }
+        }
+        let! text = String.fromChars(cs.slice(start, i)).replace("_", "")
+        if text.startsWith(".") { text = "0${text}" }
+        text = text.replace(".e", ".0e").replace(".E", ".0E")
+        if text.endsWith(".") { text = "${text}0" }
+        match text.toFloat() {
+          Some(let v) => out.append!(Num(v))
+          None => return Err("bad number ${text}")
+        }
+      }
+      when letter(c) => {
+        let start = i
+        while i < cs.size() && (letter(cs.get(i)) || cs.get(i).isAsciiDigit()) { i += 1 }
+        out.append!(Name(String.fromChars(cs.slice(start, i))))
+      }
+      // a..b: a range, for a chart's variable
+      when (c == '.' && next == '.') || c == '…' => {
+        out.append!(Sym('…'))
+        i += if c == '.' { 2 } else { 1 }
+      }
+      when "+-*/%^(),=×÷[];:@'·".contains("${c}") => {
+        out.append!(Sym(match c {
+          '×' => '*'
+          '÷' => '/'
+          '·' => '@'
+          _ => c
+        }))
+        i += 1
+      }
+      _ => return Err("unexpected ${c}")
+    }
+  }
+  Ok(out)
+}
+
+func whole(t: Tensor, what: String) -> Result<Int, String> {
+  ensure(t.isScalar(), "${what} must be a number, not ${shapeText(t.shape)}")?
+  let x = t.first()
+  ensure(math.floor(x) == x, "${what} must be a whole number")?
+  Ok(x.toInt())
+}
+
+// The sizes given as numbers or as one vector: zeros(2, 3), zeros([2, 3]), zeros(shape(m)).
+func dims(args: Array<Tensor>, what: String) -> Result<Array<Int>, String> {
+  ensure(args.size() > 0, "${what} needs sizes")?
+  ensure(args.all(a => a.rank() <= 1), "${what} takes sizes as numbers or a vector")?
+  args.flatMap(a => a.data).tryMap(x => if math.floor(x) == x { Ok(x.toInt()) } else { Err("sizes must be whole numbers") })
+}
+
+func divide(a: Tensor, b: Tensor, trial: Bool, f: (Float, Float) -> Float) -> Result<Tensor, String> {
+  ensure(trial || !b.data.contains(0.0), "division by zero")?
+  zipWith(a, b, (x, y) => if y == 0.0 { 0.0 } else { f(x, y) })
+}
+
+struct Parser {
+  toks: Array<Token>
+  at: Int = 0
+  scope: Scope
+  trial: Bool
+}
+
+impl Parser {
+  func peek() -> Option<Token> { self.toks.at(self.at) }
+
+  func skip!() -> Unit { self.at += 1 }
+
+  func expect!(c: Char) -> Result<Unit, String> {
+    match self.peek() {
+      Some(Sym(let s)) when s == c => {
+        self.skip!()
+        Ok(())
+      }
+      Some(let t) => Err("expected ${c}, got ${describe(t)}")
+      None => Err("missing ${c}")
+    }
+  }
+
+  // In a trial run what values do wrong is passed over: their shapes are not known yet.
+  func soft(r: Result<Tensor, String>) -> Result<Tensor, String> {
+    if self.trial { Ok(r.getOr(scalar(0.0))) } else { r }
+  }
+
+  func expr!() -> Result<Tensor, String> {
+    let! v = self.term!()?
+    while true {
+      match self.peek() {
+        Some(Sym('+')) => {
+          self.skip!()
+          let b = self.term!()?
+          v = self.soft(zipWith(v, b, (x, y) => x + y))?
+        }
+        Some(Sym('-')) => {
+          self.skip!()
+          let b = self.term!()?
+          v = self.soft(zipWith(v, b, (x, y) => x - y))?
+        }
+        _ => return Ok(v)
+      }
+    }
+    Ok(v)
+  }
+
+  func term!() -> Result<Tensor, String> {
+    let! v = self.unary!()?
+    while true {
+      match self.peek() {
+        Some(Sym('*')) => {
+          self.skip!()
+          let b = self.unary!()?
+          v = self.soft(zipWith(v, b, (x, y) => x * y))?
+        }
+        Some(Sym('@')) => {
+          self.skip!()
+          let b = self.unary!()?
+          v = self.soft(matmul(v, b))?
+        }
+        Some(Sym('/')) => {
+          self.skip!()
+          let b = self.unary!()?
+          v = self.soft(divide(v, b, self.trial, (x, y) => x / y))?
+        }
+        Some(Name("mod")) => {
+          self.skip!()
+          let b = self.unary!()?
+          v = self.soft(divide(v, b, self.trial, (x, y) => math.rem(x, y)))?
+        }
+        // 2pi, 3(4 + 5): multiplication without a sign
+        Some(Name(_)) | Some(Sym('(')) | Some(Ref(_)) => {
+          let b = self.power!()?
+          v = self.soft(zipWith(v, b, (x, y) => x * y))?
+        }
+        _ => return Ok(v)
+      }
+    }
+    Ok(v)
+  }
+
+  func unary!() -> Result<Tensor, String> {
+    match self.peek() {
+      Some(Sym('-')) => {
+        self.skip!()
+        let v = self.unary!()?
+        Ok(v.map(x => 0.0 - x))
+      }
+      Some(Sym('+')) => {
+        self.skip!()
+        self.unary!()
+      }
+      _ => self.power!()
+    }
+  }
+
+  func power!() -> Result<Tensor, String> {
+    let base = self.postfix!()?
+    if self.peek() == Some(Sym('^')) {
+      self.skip!()
+      let ex = self.unary!()?
+      self.soft(zipWith(base, ex, (x, y) => math.pow(x, y)))
+    } else {
+      Ok(base)
+    }
+  }
+
+  // 5%, m' (transposed), m[1, 2], m[:, 0], v[1:3].
+  func postfix!() -> Result<Tensor, String> {
+    let! v = self.atom!()?
+    while true {
+      match self.peek() {
+        Some(Sym('%')) => {
+          self.skip!()
+          v = v.map(x => x / 100.0)
+        }
+        Some(Sym('\'')) => {
+          self.skip!()
+          v = transpose(v)
+        }
+        Some(Sym('[')) => {
+          self.skip!()
+          let picks = self.picks!()?
+          v = self.soft(pick(v, picks))?
+        }
+        _ => return Ok(v)
+      }
+    }
+    Ok(v)
+  }
+
+  func picks!() -> Result<Array<Pick>, String> {
+    let! out: Array<Pick> = []
+    while true {
+      let from = if self.peek() == Some(Sym(':')) { None } else { Some(self.index!()?) }
+      if self.peek() == Some(Sym(':')) {
+        self.skip!()
+        let to = if self.peek() == Some(Sym(',')) || self.peek() == Some(Sym(']')) { None } else { Some(self.index!()?) }
+        out.append!(Span(from, to))
+      } else {
+        out.append!(One(from ?? 0))
+      }
+      match self.peek() {
+        Some(Sym(',')) => self.skip!()
+        Some(Sym(']')) => {
+          self.skip!()
+          return Ok(out)
+        }
+        Some(let t) => return Err("expected , or ] in an index, got ${describe(t)}")
+        None => return Err("missing ]")
+      }
+    }
+    Ok(out)
+  }
+
+  func index!() -> Result<Int, String> {
+    let t = self.expr!()?
+    if self.trial { Ok(0) } else { whole(t, "an index") }
+  }
+
+  // [1, 2, 3] a vector; [1, 2; 3, 4] or [[1, 2], [3, 4]] a matrix; deeper for tensors.
+  func list!() -> Result<Tensor, String> {
+    let! rows: Array<Array<Tensor>> = []
+    let! row: Array<Tensor> = []
+    while true {
+      row.append!(self.expr!()?)
+      match self.peek() {
+        Some(Sym(',')) => self.skip!()
+        Some(Sym(';')) => {
+          self.skip!()
+          rows.append!(row)
+          row = []
+        }
+        Some(Sym(']')) => {
+          self.skip!()
+          if rows.size() == 0 { return self.soft(stack(row)) }
+          rows.append!(row)
+          let stacked = match rows.tryMap(r => stack(r)) {
+            Ok(let rs) => stack(rs)
+            Err(let why) => Err(why)
+          }
+          return self.soft(stacked)
+        }
+        Some(let t) => return Err("expected , ; or ], got ${describe(t)}")
+        None => return Err("missing ]")
+      }
+    }
+    Ok(scalar(0.0))
+  }
+
+  func atom!() -> Result<Tensor, String> {
+    match self.peek() {
+      None => Err("a value is missing")
+      Some(Num(let v)) => {
+        self.skip!()
+        Ok(scalar(v))
+      }
+      Some(Ref(let n)) => {
+        self.skip!()
+        match {
+          when n == 0 => self.scope.ans.okOr("no result above yet")
+          when n < 1 => Err("no such line")
+          when n >= self.scope.line => Err("$${n}: line ${n} is not above this one")
+          _ => self.scope.results.find(n).okOr("line ${n} has no result")
+        }
+      }
+      Some(Sym('(')) => {
+        self.skip!()
+        let v = self.expr!()?
+        self.expect!(')')?
+        Ok(v)
+      }
+      Some(Sym('[')) => {
+        self.skip!()
+        ensure(self.peek() != Some(Sym(']')), "[ ] is empty")?
+        self.list!()
+      }
+      Some(Name(let n)) => {
+        self.skip!()
+        match {
+          // sum alone: the numbers since the last blank line; sum(v): of a tensor.
+          when n == "sum" && self.peek() != Some(Sym('(')) => Ok(scalar(self.scope.sum))
+          when charts.contains(n) => Err("${n} draws on a line of its own")
+          when functions.contains(n) => {
+            let args = self.args!(n)?
+            self.soft(call(n, args))
+          }
+          when n == "ans" => self.scope.ans.okOr("no result above yet")
+          _ => match self.scope.funcs.find(f => f.name == n) {
+            Some(let f) => {
+              let args = self.args!(n)?
+              ensure(args.size() == f.params.size(), "${n} needs ${f.params.size()} value${if f.params.size() == 1 { "" } else { "s" }}")?
+              let! names = f.names
+              for let z in Array.zip(f.params, args) { names.set!(z.left, z.right) }
+              // The body sees the functions declared before this one.
+              let before = self.scope.funcs.slice(0, self.scope.funcs.indexWhere(g => g.name == n) ?? 0)
+              run(f.body, Scope(names, funcs: before, ans: f.ans, sum: f.sum, results: f.results, line: f.line), self.trial)
+            }
+            None => self.scope.names.find(n).okOr("unknown name ${n}")
+          }
+        }
+      }
+      Some(let t) => Err("unexpected ${describe(t)}")
+    }
+  }
+
+  func args!(n: String) -> Result<Array<Tensor>, String> {
+    ensure(self.peek() == Some(Sym('(')), "${n} needs ( )")?
+    self.skip!()
+    let! out: Array<Tensor> = []
+    if self.peek() == Some(Sym(')')) {
+      self.skip!()
+      return Ok(out)
+    }
+    out.append!(self.expr!()?)
+    while self.peek() == Some(Sym(',')) {
+      self.skip!()
+      out.append!(self.expr!()?)
+    }
+    self.expect!(')')?
+    Ok(out)
+  }
+}
+
+func one(n: String, a: Array<Tensor>) -> Result<Tensor, String> {
+  ensure(a.size() == 1, "${n} needs 1 value")?
+  Ok(a.get(0))
+}
+
+func two(n: String, a: Array<Tensor>) -> Result<Unit, String> {
+  ensure(a.size() == 2, "${n} needs 2 values")
+}
+
+func total(xs: Array<Float>) -> Float {
+  let! s = 0.0
+  for let x in xs { s += x }
+  s
+}
+
+func product(xs: Array<Float>) -> Float {
+  let! s = 1.0
+  for let x in xs { s *= x }
+  s
+}
+
+func smallest(xs: Array<Float>) -> Float { xs.min() ?? 0.0 }
+
+func largest(xs: Array<Float>) -> Float { xs.max() ?? 0.0 }
+
+func mean(xs: Array<Float>) -> Float { total(xs) / xs.size().toFloat() }
+
+// sum(t): of all the numbers; sum(t, axis): along one axis.
+func reduced(n: String, a: Array<Tensor>, f: (Array<Float>) -> Float) -> Result<Tensor, String> {
+  match a.size() {
+    1 => Ok(scalar(f(a.get(0).data)))
+    2 => reduce(a.get(0), whole(a.get(1), "the axis")?, f)
+    _ => Err("${n} needs a tensor, and an axis or not")
+  }
+}
+
+func call(n: String, a: Array<Tensor>) -> Result<Tensor, String> {
+  // round(x, 2): to two places after the point.
+  if n == "round" && a.size() == 2 {
+    let places = whole(a.get(1), "the places")?
+    ensure(places >= 0 && places <= 12, "round takes 0 to 12 places")?
+    let k = math.pow(10.0, places.toFloat())
+    return Ok(a.get(0).map(x => math.round(x * k) / k))
+  }
+  if elementwise.contains(n) {
+    let t = one(n, a)?
+    return Ok(t.map(x => apply(n, x)))
+  }
+  match n {
+    "min" => if a.size() == 1 { reduced(n, a, smallest) } else { across(n, a, (x, y) => math.min(x, y)) }
+    "max" => if a.size() == 1 { reduced(n, a, largest) } else { across(n, a, (x, y) => math.max(x, y)) }
+    "sum" => reduced(n, a, total)
+    "prod" => reduced(n, a, product)
+    "avg" | "mean" => if a.size() <= 2 && (a.size() == 1 || a.get(0).rank() > 0) { reduced(n, a, mean) } else { across(n, a, (x, y) => x + y).map(t => t.map(x => x / a.size().toFloat())) }
+    "pow" => {
+      two(n, a)?
+      zipWith(a.get(0), a.get(1), (x, y) => math.pow(x, y))
+    }
+    "transpose" => {
+      if a.size() == 1 { return Ok(transpose(a.get(0))) }
+      permute(a.get(0), dims(a.slice(1, a.size()), n)?)
+    }
+    "permute" => {
+      ensure(a.size() >= 2, "permute needs a tensor and its axes")?
+      permute(a.get(0), dims(a.slice(1, a.size()), n)?)
+    }
+    "det" => Ok(scalar(det(one(n, a)?)?))
+    "inv" => inverse(one(n, a)?)
+    "solve" => {
+      two(n, a)?
+      matmul(inverse(a.get(0))?, a.get(1))
+    }
+    "trace" => {
+      let t = one(n, a)?
+      ensure(t.rank() == 2, "trace needs a matrix")?
+      let k = t.shape.get(0).min(t.shape.get(1))
+      Ok(scalar(total(Array.generate(k, i => t.data.get(i * t.shape.get(1) + i)))))
+    }
+    "diag" => {
+      let t = one(n, a)?
+      match t.rank() {
+        1 => {
+          let k = t.data.size()
+          Ok(Tensor([k, k], Array.generate(k * k, i => if i / k == i % k { t.data.get(i / k) } else { 0.0 })))
+        }
+        2 => {
+          let k = t.shape.get(0).min(t.shape.get(1))
+          Ok(vector(Array.generate(k, i => t.data.get(i * t.shape.get(1) + i))))
+        }
+        _ => Err("diag needs a vector or a matrix")
+      }
+    }
+    "eye" => eye(whole(one(n, a)?, "the size")?)
+    "zeros" => filled(dims(a, n)?, 0.0)
+    "ones" => filled(dims(a, n)?, 1.0)
+    "fill" => {
+      ensure(a.size() >= 2, "fill needs a value and sizes")?
+      ensure(a.get(0).isScalar(), "fill's value must be a number")?
+      filled(dims(a.slice(1, a.size()), n)?, a.get(0).first())
+    }
+    "range" => {
+      let ns = a.tryMap(t => if t.isScalar() { Ok(t.first()) } else { Err("range takes numbers") })?
+      let from = if ns.size() >= 2 { ns.get(0) } else { 0.0 }
+      let to = if ns.size() >= 2 { ns.get(1) } else { ns.at(0) ?? 0.0 }
+      let step = ns.at(2) ?? 1.0
+      ensure(ns.size() >= 1 && ns.size() <= 3, "range needs (to), (from, to) or (from, to, step)")?
+      ensure(step != 0.0, "the step cannot be 0")?
+      let k = math.ceil((to - from) / step).toInt()
+      ensure(k > 0, "the range is empty")?
+      ensure(k <= 1000000, "that is more than a million numbers")?
+      Ok(vector(Array.generate(k, i => from + i.toFloat() * step)))
+    }
+    "linspace" => {
+      ensure(a.size() == 3 && a.all(t => t.isScalar()), "linspace needs (from, to, count)")?
+      let k = whole(a.get(2), "the count")?
+      ensure(k >= 2 && k <= 1000000, "the count must be from 2 to a million")?
+      let from = a.get(0).first()
+      let to = a.get(1).first()
+      Ok(vector(Array.generate(k, i => from + (to - from) * i.toFloat() / (k - 1).toFloat())))
+    }
+    "reshape" => {
+      ensure(a.size() >= 2, "reshape needs a tensor and sizes")?
+      reshape(a.get(0), dims(a.slice(1, a.size()), n)?)
+    }
+    "flatten" => {
+      let t = one(n, a)?
+      Ok(vector(t.data))
+    }
+    "outer" => {
+      two(n, a)?
+      Ok(outer(a.get(0), a.get(1)))
+    }
+    "cross" => {
+      two(n, a)?
+      cross(a.get(0), a.get(1))
+    }
+    "dot" => {
+      two(n, a)?
+      matmul(a.get(0), a.get(1))
+    }
+    "norm" => Ok(scalar(math.sqrt(total(one(n, a)?.data.map(x => x * x)))))
+    "shape" => {
+      let t = one(n, a)?
+      ensure(t.rank() > 0, "a number has no shape")?
+      Ok(vector(t.shape.map(d => d.toFloat())))
+    }
+    "size" => Ok(scalar(one(n, a)?.data.size().toFloat()))
+    "ndim" => Ok(scalar(one(n, a)?.rank().toFloat()))
+    _ => Ok(scalar(matrixRank(one(n, a)?)?.toFloat()))
+  }
+}
+
+// min(a, b, c): element by element.
+func across(n: String, a: Array<Tensor>, f: (Float, Float) -> Float) -> Result<Tensor, String> {
+  ensure(a.size() > 0, "${n} needs values")?
+  let! v = a.get(0)
+  for let t in a.slice(1, a.size()) { v = zipWith(v, t, f)? }
+  Ok(v)
+}
+
+func apply(n: String, x: Float) -> Float {
+  match n {
+    "sqrt" => math.sqrt(x)
+    "cbrt" => if x < 0.0 { 0.0 - math.pow(0.0 - x, 1.0 / 3.0) } else { math.pow(x, 1.0 / 3.0) }
+    "abs" => math.abs(x)
+    "round" => math.round(x)
+    "floor" => math.floor(x)
+    "ceil" => math.ceil(x)
+    "ln" => math.ln(x)
+    "log" => math.log10(x)
+    "log2" => math.log2(x)
+    "exp" => math.exp(x)
+    "sin" => math.sin(x)
+    "cos" => math.cos(x)
+    "tan" => math.tan(x)
+    "asin" => math.asin(x)
+    "acos" => math.acos(x)
+    "sign" => if x > 0.0 { 1.0 } else { if x < 0.0 { -1.0 } else { 0.0 } }
+    _ => math.atan(x)
+  }
+}
+
+
+// --- charts ---
+
+// The arguments of name( ... ) as they are written, split at the commas outside brackets.
+func splitArgs(toks: Array<Token>) -> Result<Array<Array<Token>>, String> {
+  let! args: Array<Array<Token>> = []
+  let! part: Array<Token> = []
+  let! depth = 0
+  for Indexed(let i, let t) in toks.enumerate() {
+    if i >= 2 {
+      match t {
+        Sym('(') | Sym('[') => {
+          depth += 1
+          part.append!(t)
+        }
+        Sym(')') when depth == 0 => {
+          if part.size() > 0 || args.size() > 0 { args.append!(part) }
+          ensure(i == toks.size() - 1, "a chart is drawn on a line of its own: nothing may follow its )")?
+          return Ok(args)
+        }
+        Sym(')') | Sym(']') => {
+          depth -= 1
+          part.append!(t)
+        }
+        Sym(',') when depth == 0 => {
+          args.append!(part)
+          part = []
+        }
+        _ => part.append!(t)
+      }
+    }
+  }
+  Err("missing )")
+}
+
+// A named range of a chart: x = -2..2. Its name is the variable the curve is written in.
+struct Range {
+  name: String
+  from: Float
+  to: Float
+}
+
+func rangeOf(name: String, toks: Array<Token>, scope: Scope) -> Result<Range, String> {
+  ensure(!builtin(name) && !scope.funcs.any(f => f.name == name), "${name} is a built-in or a function: name the variable otherwise")?
+  let at = toks.indexWhere(t => t == Sym('…')).okOr("${name} needs a range: ${name} = from..to")?
+  ensure(at > 0 && at < toks.size() - 1, "${name} needs a range: ${name} = from..to")?
+  let from = number(toks.slice(0, at), scope, "the start of ${name}")?
+  let to = number(toks.slice(at + 1, toks.size()), scope, "the end of ${name}")?
+  ensure(to > from, "the end of ${name} must be after its start")?
+  Ok(Range(name, from, to))
+}
+
+func isFunction(n: String, scope: Scope) -> Bool {
+  elementwise.contains(n) || scope.funcs.any(f => f.name == n)
+}
+
+// An argument that is a function of the variables: sin, f, or an expression in them (x^2 + 1).
+// The variables are given in the order of the ranges: a function's arguments go in that order.
+func curve(arg: Array<Token>, scope: Scope, vars: Array<Entry<String, Tensor>>) -> Result<Tensor, String> {
+  let toks = match arg {
+    [Name(let f)] when isFunction(f, scope) => {
+      let! call = [Name(f), Sym('(')]
+      for Indexed(let i, let v) in vars.enumerate() {
+        if i > 0 { call.append!(Sym(',')) }
+        call.append!(Name(v.key))
+      }
+      call.append(Sym(')'))
+    }
+    _ => arg
+  }
+  run(toks, Scope(...scope, names: scope.names.merge(mapOf(vars))), false)
+}
+
+func number(arg: Array<Token>, scope: Scope, what: String) -> Result<Float, String> {
+  let t = run(arg, scope, false)?
+  ensure(t.isScalar(), "${what} must be a number")?
+  Ok(t.first())
+}
+
+func steps(from: Float, to: Float, k: Int) -> Array<Float> {
+  Array.generate(k, i => from + (to - from) * i.toFloat() / (k - 1).toFloat())
+}
+
+// Values over xs as series: a vector is one, a matrix one for each row.
+// The text of tokens, as it would be written: for naming a chart's lines.
+func textOf(toks: Array<Token>) -> String {
+  let! out = ""
+  let! prev: Option<Token> = None
+  for let t in toks {
+    // A sign with nothing to its left is written against what follows: -t, (-1).
+    let unary = match prev {
+      None | Some(Sym('(')) | Some(Sym('[')) | Some(Sym(',')) | Some(Sym('^')) => true
+      Some(Sym(let c)) => "+-*/@=".contains("${c}")
+      _ => false
+    }
+    prev = Some(t)
+    let piece = match t {
+      Sym('-') | Sym('+') when unary => describe(t)
+      Num(let v) => show(v).replace("\u{2009}", "")
+      Name(let n) => n
+      Ref(0) => "$"
+      Ref(let n) => "$${n}"
+      Sym('…') => ".."
+      Sym(',') => ", "
+      Sym(let c) when "+-*/@=".contains("${c}") => " ${c} "
+      Sym(let c) => "${c}"
+    }
+    out = "${out}${piece}"
+  }
+  out.trim()
+}
+
+// The names of the lines an argument draws: each item of a list written out, or the whole.
+func namesOf(arg: Array<Token>, count: Int) -> Array<String> {
+  if count == 1 { return [textOf(arg)] }
+  if arg.size() >= 2 && arg.get(0) == Sym('[') && arg.last() == Some(Sym(']')) {
+    let items = splitArgs([Name(""), Sym('(')].concat(arg.slice(1, arg.size() - 1)).append(Sym(')'))).getOr([])
+    if items.size() == count { return items.map(textOf) }
+  }
+  Array.generate(count, i => "${textOf(arg)}[${i}]")
+}
+
+func seriesOf(axis: String, xs: Array<Float>, ys: Tensor, arg: Array<Token>) -> Result<Array<Series>, String> {
+  let n = xs.size()
+  match ys.rank() {
+    0 => Ok([Series(textOf(arg), axis, xs, Array.filled(n, ys.first()))])
+    1 => {
+      ensure(ys.data.size() == n, "${n} x values but ${ys.data.size()} y values")?
+      Ok([Series(textOf(arg), axis, xs, ys.data)])
+    }
+    2 => {
+      ensure(ys.shape.get(1) == n, "${n} x values but rows of ${ys.shape.get(1)}")?
+      let names = namesOf(arg, ys.shape.get(0))
+      Ok(Array.generate(ys.shape.get(0), r => Series(names.get(r), axis, xs, ys.data.slice(r * n, r * n + n))))
+    }
+    _ => Err("a chart takes a vector or a matrix, not ${shapeText(ys.shape)}")
+  }
+}
+
+func indices(n: Int) -> Array<Float> { Array.generate(n, i => i.toFloat()) }
+
+func chart(n: String, toks: Array<Token>, scope: Scope) -> Result<Chart, String> {
+  let args = splitArgs(toks)?
+  ensure(args.all(a => a.size() > 0), "an argument of ${n} is empty")?
+  // name = from..to is a range; the rest are values or the curve.
+  let! ranges: Array<Range> = []
+  let! values: Array<Array<Token>> = []
+  for let a in args {
+    match a {
+      [Name(let v), Sym('='), ..let rest] => {
+        ensure(!ranges.any(r => r.name == v), "${v} is given twice")?
+        ranges.append!(rangeOf(v, rest, scope)?)
+      }
+      _ => {
+        ensure(ranges.size() == 0, "the ranges come after the values: ${n}(f, x = -2..2)")?
+        values.append!(a)
+      }
+    }
+  }
+  if n == "plot3" { return surface(values, ranges, scope) }
+  let series = match values.size(), ranges.size() {
+    1, 0 => {
+      let ys = run(values.get(0), scope, false)?
+      ensure(ys.rank() >= 1, "${n} of a value needs a vector or a matrix; a curve needs a range, as ${n}(x^2, x = -2..2)")?
+      seriesOf("index", indices(ys.shape.get(ys.rank() - 1)), ys, values.get(0))?
+    }
+    2, 0 => {
+      let xs = run(values.get(0), scope, false)?
+      ensure(xs.rank() == 1, "the x values must be a vector")?
+      seriesOf(textOf(values.get(0)), xs.data, run(values.get(1), scope, false)?, values.get(1))?
+    }
+    1, 1 => {
+      let r = ranges.get(0)
+      let xs = steps(r.from, r.to, if n == "scatter" { 40 } else { 400 })
+      // A function given by its name is named as called: sin as sin(x).
+      let named = match values.get(0) {
+        [Name(let f)] when isFunction(f, scope) => [Name(f), Sym('('), Name(r.name), Sym(')')]
+        _ => values.get(0)
+      }
+      seriesOf(r.name, xs, curve(values.get(0), scope, [Entry(r.name, vector(xs))])?, named)?
+    }
+    _, _ => return Err("${n}(ys), ${n}(xs, ys) or ${n}(curve, x = from..to), as ${n}(x^2, x = -2..2)")
+  }
+  Ok(if n == "scatter" { Dots(series) } else { Lines(series) })
+}
+
+let side = 32
+
+func surface(values: Array<Array<Token>>, ranges: Array<Range>, scope: Scope) -> Result<Chart, String> {
+  match values.size(), ranges.size() {
+    1, 0 => {
+      let z = run(values.get(0), scope, false)?
+      ensure(z.rank() == 2 && z.shape.get(0) >= 2 && z.shape.get(1) >= 2, "plot3 of a value needs a matrix of heights, at least 2×2; a surface needs two ranges, as plot3(x * y, x = -1..1, y = -1..1)")?
+      let rows = z.shape.get(0)
+      let cols = z.shape.get(1)
+      // Large matrices are drawn from every few rows and columns.
+      let ri = picked(rows, 60)
+      let ci = picked(cols, 60)
+      Ok(Surface(Grid("column", "row", ci.map(c => c.toFloat()), ri.map(r => r.toFloat()), ri.flatMap(r => ci.map(c => z.data.get(r * cols + c))))))
+    }
+    1, 2 => {
+      let rx = ranges.get(0)
+      let ry = ranges.get(1)
+      let xs = steps(rx.from, rx.to, side)
+      let ys = steps(ry.from, ry.to, side)
+      let gx = Tensor([side, side], Array.generate(side * side, i => xs.get(i % side)))
+      let gy = Tensor([side, side], Array.generate(side * side, i => ys.get(i / side)))
+      let z = curve(values.get(0), scope, [Entry(rx.name, gx), Entry(ry.name, gy)])?
+      let heights = match z.rank() {
+        0 => Array.filled(side * side, z.first())
+        _ => {
+          ensure(z.shape == [side, side], "the heights must be numbers, not ${shapeText(z.shape)}")?
+          z.data
+        }
+      }
+      Ok(Surface(Grid(rx.name, ry.name, xs, ys, heights)))
+    }
+    _, _ => Err("plot3(Z matrix) or plot3(surface, x = from..to, y = from..to), as plot3(sin(x) * cos(y), x = -3..3, y = -3..3)")
+  }
+}
+
+func picked(n: Int, most: Int) -> Array<Int> {
+  if n <= most { Array.generate(n, i => i) } else { Array.generate(most, i => i * (n - 1) / (most - 1)) }
+}
+
+// --- colours of the text ---
+
+pub enum Kind {
+  Plain
+  Number
+  Constant          // a name the person defined: rate = 85
+  UserFunction      // a function the person declared: f(x) = ...
+  Builtin           // sqrt, pi, plot, ...
+  Reference         // $, $3, ans, sum
+  Comment
+}
+
+// A piece of a line and what it is, for colouring the editor.
+pub struct Piece {
+  pub text: String
+  pub kind: Kind
+}
+
+// The pieces of a line, all its characters in order, spaces too.
+pub func pieces(line: String, constants: Set<String>, functions: Set<String>) -> Array<Piece> {
+  let cs = line.chars()
+  let! out: Array<Piece> = []
+  let! i = 0
+  while i < cs.size() {
+    let c = cs.get(i)
+    let next = cs.at(i + 1) ?? ' '
+    let start = i
+    let kind = match {
+      when c == '#' || (c == '/' && next == '/') => {
+        i = cs.size()
+        Comment
+      }
+      when letter(c) => {
+        while i < cs.size() && (letter(cs.get(i)) || cs.get(i).isAsciiDigit()) { i += 1 }
+        let name = String.fromChars(cs.slice(start, i))
+        match {
+          when name == "ans" || name == "sum" && cs.at(i) != Some('(') => Reference
+          when functions.contains(name) => UserFunction
+          when constants.contains(name) => Constant
+          when builtin(name) => Builtin
+          _ => Plain
+        }
+      }
+      when c.isAsciiDigit() || (c == '.' && next.isAsciiDigit()) => {
+        while i < cs.size() && (cs.get(i).isAsciiDigit() || (cs.get(i) == '.' && (cs.at(i + 1) ?? ' ') != '.') || cs.get(i) == '_') { i += 1 }
+        Number
+      }
+      when c == '$' => {
+        i += 1
+        while i < cs.size() && cs.get(i).isAsciiDigit() { i += 1 }
+        Reference
+      }
+      _ => {
+        i += 1
+        Plain
+      }
+    }
+    let text = String.fromChars(cs.slice(start, i))
+    // Plain characters one after another make one piece.
+    if kind == Plain && out.last() == Some(let last) && last.kind == Plain {
+      out.set!(out.size() - 1, Piece("${last.text}${text}", Plain))
+    } else {
+      out.append!(Piece(text, kind))
+    }
+  }
+  out
+}

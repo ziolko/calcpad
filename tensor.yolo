@@ -1,0 +1,341 @@
+// Tensors: a shape and the numbers, row after row (the last index changes fastest).
+// A number is a tensor of shape [], a vector [n], a matrix [rows, columns].
+import std/math
+
+pub struct Tensor {
+  pub shape: Array<Int>
+  pub data: Array<Float>
+}
+
+pub func scalar(x: Float) -> Tensor { Tensor([], [x]) }
+
+pub func vector(xs: Array<Float>) -> Tensor { Tensor([xs.size()], xs) }
+
+func count(shape: Array<Int>) -> Int {
+  let! n = 1
+  for let d in shape { n *= d }
+  n
+}
+
+pub func shapeText(shape: Array<Int>) -> String {
+  if shape.size() == 0 { "number" } else { shape.map(d => "${d}").join("×") }
+}
+
+impl Tensor {
+  pub func rank() -> Int { self.shape.size() }
+
+  pub func isScalar() -> Bool { self.shape.size() == 0 }
+
+  pub func first() -> Float { self.data.get(0) }
+
+  pub func map(f: (Float) -> Float) -> Tensor { Tensor(self.shape, self.data.map(f)) }
+}
+
+// The index along every axis of the element at a flat position.
+func indexOf(flat: Int, shape: Array<Int>) -> Array<Int> {
+  let! out = Array.filled(shape.size(), 0)
+  let! rest = flat
+  let! axis = shape.size() - 1
+  while axis >= 0 {
+    let d = shape.get(axis)
+    out.set!(axis, rest % d)
+    rest = rest / d
+    axis -= 1
+  }
+  out
+}
+
+func strides(shape: Array<Int>) -> Array<Int> {
+  let! out = Array.filled(shape.size(), 1)
+  let! axis = shape.size() - 2
+  while axis >= 0 {
+    out.set!(axis, out.get(axis + 1) * shape.get(axis + 1))
+    axis -= 1
+  }
+  out
+}
+
+// Two tensors combined element by element; shapes broadcast as in NumPy.
+pub func zipWith(a: Tensor, b: Tensor, f: (Float, Float) -> Float) -> Result<Tensor, String> {
+  match {
+    when a.shape == b.shape => Ok(Tensor(a.shape, Array.zip(a.data, b.data).map(z => f(z.left, z.right))))
+    when b.isScalar() => {
+      let y = b.first()
+      Ok(a.map(x => f(x, y)))
+    }
+    when a.isScalar() => {
+      let x = a.first()
+      Ok(b.map(y => f(x, y)))
+    }
+    _ => {
+      let rank = a.rank().max(b.rank())
+      let sa = Array.filled(rank - a.rank(), 1).concat(a.shape)
+      let sb = Array.filled(rank - b.rank(), 1).concat(b.shape)
+      let! shape: Array<Int> = []
+      for let z in Array.zip(sa, sb) {
+        ensure(z.left == z.right || z.left == 1 || z.right == 1, "shapes ${shapeText(a.shape)} and ${shapeText(b.shape)} do not match")?
+        shape.append!(z.left.max(z.right))
+      }
+      let ta = strides(sa)
+      let tb = strides(sb)
+      let data = Array.generate(count(shape), i => {
+        let at = indexOf(i, shape)
+        let! ia = 0
+        let! ib = 0
+        for let k in 0..rank {
+          if sa.get(k) > 1 { ia += at.get(k) * ta.get(k) }
+          if sb.get(k) > 1 { ib += at.get(k) * tb.get(k) }
+        }
+        f(a.data.get(ia), b.data.get(ib))
+      })
+      Ok(Tensor(shape, data))
+    }
+  }
+}
+
+// Tensors of the same shape one after another: a new first axis.
+pub func stack(items: Array<Tensor>) -> Result<Tensor, String> {
+  ensure(items.size() > 0, "[ ] is empty")?
+  let shape = items.get(0).shape
+  let! data: Array<Float> = []
+  for let t in items {
+    ensure(t.shape == shape, "the items of [ ] differ in shape: ${shapeText(shape)} and ${shapeText(t.shape)}")?
+    data = data.concat(t.data)
+  }
+  Ok(Tensor([items.size()].concat(shape), data))
+}
+
+// The product of matrices; for other tensors the last axis of a with the first of b,
+// as NumPy's dot: vector @ vector is a number, matrix @ vector a vector.
+pub func matmul(a: Tensor, b: Tensor) -> Result<Tensor, String> {
+  if a.isScalar() || b.isScalar() { return zipWith(a, b, (x, y) => x * y) }
+  let k = a.shape.get(a.rank() - 1)
+  ensure(k == b.shape.get(0), "@ needs the last size of the left (${shapeText(a.shape)}) to equal the first of the right (${shapeText(b.shape)})")?
+  let shape = a.shape.slice(0, a.rank() - 1).concat(b.shape.slice(1, b.rank()))
+  let n = count(b.shape) / k
+  let data = Array.generate(count(shape), at => {
+    let i = at / n
+    let j = at % n
+    let! s = 0.0
+    for let t in 0..k { s += a.data.get(i * k + t) * b.data.get(t * n + j) }
+    s
+  })
+  Ok(Tensor(shape, data))
+}
+
+// The axes in another order: axes[i] is the axis of t that becomes axis i.
+pub func permute(t: Tensor, axes: Array<Int>) -> Result<Tensor, String> {
+  ensure(axes.size() == t.rank() && axes.sorted() == Array.generate(t.rank(), i => i), "permute needs each axis of ${shapeText(t.shape)} once")?
+  let shape = axes.map(a => t.shape.get(a))
+  let st = strides(t.shape)
+  let data = Array.generate(t.data.size(), i => {
+    let at = indexOf(i, shape)
+    let! src = 0
+    for Indexed(let k, let a) in axes.enumerate() { src += at.get(k) * st.get(a) }
+    t.data.get(src)
+  })
+  Ok(Tensor(shape, data))
+}
+
+// The axes reversed: rows and columns swapped for a matrix; a vector stays as it is.
+pub func transpose(t: Tensor) -> Tensor {
+  permute(t, Array.generate(t.rank(), i => t.rank() - 1 - i)).getOr(t)
+}
+
+pub func reshape(t: Tensor, dims: Array<Int>) -> Result<Tensor, String> {
+  let free = dims.filter(d => d == -1).size()
+  ensure(free <= 1, "reshape takes at most one -1")?
+  ensure(dims.all(d => d > 0 || d == -1), "reshape needs sizes above 0")?
+  let known = count(dims.filter(d => d != -1))
+  let shape = if free == 1 && known > 0 && t.data.size() % known == 0 { dims.map(d => if d == -1 { t.data.size() / known } else { d }) } else { dims }
+  ensure(count(shape) == t.data.size(), "${shapeText(t.shape)} cannot become ${shapeText(dims)}")?
+  Ok(Tensor(shape, t.data))
+}
+
+pub func filled(dims: Array<Int>, x: Float) -> Result<Tensor, String> {
+  ensure(dims.all(d => d > 0), "sizes must be above 0")?
+  ensure(count(dims) <= 1000000, "that is more than a million numbers")?
+  Ok(Tensor(dims, Array.filled(count(dims), x)))
+}
+
+pub func eye(n: Int) -> Result<Tensor, String> {
+  ensure(n > 0 && n <= 1000, "eye needs a size from 1 to 1000")?
+  Ok(Tensor([n, n], Array.generate(n * n, i => if i / n == i % n { 1.0 } else { 0.0 })))
+}
+
+// Along one axis of t, f of each line of numbers; the axis is gone from the shape.
+pub func reduce(t: Tensor, axis: Int, f: (Array<Float>) -> Float) -> Result<Tensor, String> {
+  let a = if axis < 0 { axis + t.rank() } else { axis }
+  ensure(a >= 0 && a < t.rank(), "axis ${axis} is not one of ${shapeText(t.shape)}")?
+  let outer = count(t.shape.slice(0, a))
+  let n = t.shape.get(a)
+  let inner = count(t.shape.slice(a + 1, t.rank()))
+  let shape = t.shape.slice(0, a).concat(t.shape.slice(a + 1, t.rank()))
+  let data = Array.generate(outer * inner, at => {
+    let o = at / inner
+    let i = at % inner
+    f(Array.generate(n, k => t.data.get((o * n + k) * inner + i)))
+  })
+  Ok(Tensor(shape, data))
+}
+
+// Every pair of elements multiplied: the shape of a, then that of b.
+pub func outer(a: Tensor, b: Tensor) -> Tensor {
+  Tensor(a.shape.concat(b.shape), a.data.flatMap(x => b.data.map(y => x * y)))
+}
+
+pub func cross(a: Tensor, b: Tensor) -> Result<Tensor, String> {
+  ensure(a.shape == [3] && b.shape == [3], "cross needs two vectors of 3")?
+  let x = a.data
+  let y = b.data
+  Ok(vector([
+    x.get(1) * y.get(2) - x.get(2) * y.get(1),
+    x.get(2) * y.get(0) - x.get(0) * y.get(2),
+    x.get(0) * y.get(1) - x.get(1) * y.get(0),
+  ]))
+}
+
+// --- index ---
+
+pub enum Pick {
+  One(Int)
+  Span(Option<Int>, Option<Int>)
+}
+
+// The part of t that the picks say, one for each of its first axes: a number drops its axis,
+// a span a:b keeps it.
+pub func pick(t: Tensor, picks: Array<Pick>) -> Result<Tensor, String> {
+  ensure(picks.size() <= t.rank(), "${shapeText(t.shape)} has ${t.rank()} ax${if t.rank() == 1 { "is" } else { "es" }}, not ${picks.size()}")?
+  let! chosen: Array<Array<Int>> = []
+  let! shape: Array<Int> = []
+  for Indexed(let axis, let d) in t.shape.enumerate() {
+    match picks.at(axis) ?? Span(None, None) {
+      One(let i) => {
+        let at = if i < 0 { i + d } else { i }
+        ensure(at >= 0 && at < d, "index ${i} is outside 0..${d - 1}")?
+        chosen.append!([at])
+      }
+      Span(let from, let to) => {
+        let a = place(from ?? 0, d)
+        let b = place(to ?? d, d)
+        ensure(b > a, "${from.map(x => "${x}") ?? ""}:${to.map(x => "${x}") ?? ""} picks nothing of ${d}")?
+        chosen.append!(Array.generate(b - a, k => a + k))
+        shape.append!(b - a)
+      }
+    }
+  }
+  let sizes = chosen.map(c => c.size())
+  let st = strides(t.shape)
+  let data = Array.generate(count(sizes), i => {
+    let at = indexOf(i, sizes)
+    let! src = 0
+    for let k in 0..t.rank() { src += chosen.get(k).get(at.get(k)) * st.get(k) }
+    t.data.get(src)
+  })
+  Ok(Tensor(shape, data))
+}
+
+func place(i: Int, d: Int) -> Int { (if i < 0 { i + d } else { i }).clamp(0, d) }
+
+// --- linear algebra on square matrices ---
+
+func square(t: Tensor, what: String) -> Result<Int, String> {
+  ensure(t.rank() == 2 && t.shape.get(0) == t.shape.get(1), "${what} needs a square matrix, not ${shapeText(t.shape)}")?
+  Ok(t.shape.get(0))
+}
+
+pub func det(t: Tensor) -> Result<Float, String> {
+  let n = square(t, "det")?
+  let! m = t.data
+  let! d = 1.0
+  for let c in 0..n {
+    let! p = c
+    for let r in c + 1..n {
+      if math.abs(m.get(r * n + c)) > math.abs(m.get(p * n + c)) { p = r }
+    }
+    if m.get(p * n + c) == 0.0 { return Ok(0.0) }
+    if p != c {
+      for let k in 0..n {
+        let x = m.get(c * n + k)
+        m.set!(c * n + k, m.get(p * n + k))
+        m.set!(p * n + k, x)
+      }
+      d = 0.0 - d
+    }
+    let pivot = m.get(c * n + c)
+    d *= pivot
+    for let r in c + 1..n {
+      let f = m.get(r * n + c) / pivot
+      if f != 0.0 {
+        for let k in c..n { m.set!(r * n + k, m.get(r * n + k) - f * m.get(c * n + k)) }
+      }
+    }
+  }
+  Ok(d)
+}
+
+pub func inverse(t: Tensor) -> Result<Tensor, String> {
+  let n = square(t, "inv")?
+  let w = 2 * n
+  let! m = Array.generate(n * w, i => {
+    let r = i / w
+    let c = i % w
+    if c < n { t.data.get(r * n + c) } else { if c - n == r { 1.0 } else { 0.0 } }
+  })
+  for let c in 0..n {
+    let! p = c
+    for let r in c + 1..n {
+      if math.abs(m.get(r * w + c)) > math.abs(m.get(p * w + c)) { p = r }
+    }
+    ensure(math.abs(m.get(p * w + c)) > 1.0e-12, "the matrix has no inverse (det = 0)")?
+    if p != c {
+      for let k in 0..w {
+        let x = m.get(c * w + k)
+        m.set!(c * w + k, m.get(p * w + k))
+        m.set!(p * w + k, x)
+      }
+    }
+    let pivot = m.get(c * w + c)
+    for let k in 0..w { m.set!(c * w + k, m.get(c * w + k) / pivot) }
+    for let r in 0..n {
+      let f = m.get(r * w + c)
+      if r != c && f != 0.0 {
+        for let k in 0..w { m.set!(r * w + k, m.get(r * w + k) - f * m.get(c * w + k)) }
+      }
+    }
+  }
+  Ok(Tensor([n, n], Array.generate(n * n, i => m.get((i / n) * w + n + i % n))))
+}
+
+// The rank of a matrix: how many of its rows are independent.
+pub func matrixRank(t: Tensor) -> Result<Int, String> {
+  ensure(t.rank() == 2, "rank needs a matrix, not ${shapeText(t.shape)}")?
+  let rows = t.shape.get(0)
+  let cols = t.shape.get(1)
+  let! m = t.data
+  let! big = 0.0
+  for let x in m { big = math.max(big, math.abs(x)) }
+  let tiny = big * 1.0e-10
+  let! r = 0
+  for let c in 0..cols {
+    if r < rows {
+      let! p = r
+      for let i in r + 1..rows {
+        if math.abs(m.get(i * cols + c)) > math.abs(m.get(p * cols + c)) { p = i }
+      }
+      if math.abs(m.get(p * cols + c)) > tiny {
+        for let k in 0..cols {
+          let x = m.get(r * cols + k)
+          m.set!(r * cols + k, m.get(p * cols + k))
+          m.set!(p * cols + k, x)
+        }
+        for let i in r + 1..rows {
+          let f = m.get(i * cols + c) / m.get(r * cols + c)
+          for let k in c..cols { m.set!(i * cols + k, m.get(i * cols + k) - f * m.get(r * cols + k)) }
+        }
+        r += 1
+      }
+    }
+  }
+  Ok(r)
+}

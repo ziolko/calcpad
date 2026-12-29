@@ -1,0 +1,50 @@
+// Numbers as people read them.
+import std/math
+
+// A number as people read it: up to 12 significant digits, thousands set apart.
+pub func show(x: Float) -> String {
+  match {
+    when math.isNan(x) => "not a number"
+    when !math.isFinite(x) => if x > 0.0 { "∞" } else { "-∞" }
+    when x == 0.0 => "0"
+    _ => {
+      let a = math.abs(x)
+      let sign = if x < 0.0 { "-" } else { "" }
+      if a >= 1.0e15 || a < 1.0e-6 { "${sign}${scientific(a)}" } else { "${sign}${fixed(a, 12, true)}" }
+    }
+  }
+}
+
+func scientific(a: Float) -> String {
+  let! ex = math.floor(math.log10(a)).toInt()
+  let! m = a / math.pow(10.0, ex.toFloat())
+  if m >= 10.0 {
+    m = m / 10.0
+    ex += 1
+  }
+  "${fixed(m, 8, false)}e${ex}"
+}
+
+func fixed(a: Float, digits: Int, group: Bool) -> String {
+  let whole = if a >= 1.0 { math.floor(math.log10(a)).toInt() + 1 } else { 0 }
+  let lead = if a < 1.0 { 0 - math.floor(math.log10(a)).toInt() - 1 } else { 0 }
+  let d = (digits - whole + lead).clamp(0, 15)
+  let! p = 1
+  for let k in 0..d { p *= 10 }
+  let scaled = math.round(a * p.toFloat()).toInt()
+  let ip = scaled / p
+  let! frac = if d == 0 { "" } else { (scaled % p).toString().padStart(d, '0') }
+  while frac.endsWith("0") { frac = frac.stripSuffix("0") ?? frac }
+  let head = if group { grouped(ip) } else { ip.toString() }
+  if frac == "" { head } else { "${head}.${frac}" }
+}
+
+func grouped(n: Int) -> String {
+  let cs = n.toString().chars()
+  let! out: Array<Char> = []
+  for Indexed(let i, let c) in cs.enumerate() {
+    if i > 0 && (cs.size() - i) % 3 == 0 { out.append!('\u{2009}') }
+    out.append!(c)
+  }
+  String.fromChars(out)
+}

@@ -1,0 +1,295 @@
+import std/grant.{Folder, Clicked, Changed, Submitted, Replaced, Key, Hovered, Dragged, Restarting, Closed}
+import std/json
+import std/math
+import std/time
+import std/ui/item.{Item, Reach, Rewrite, el, span, field, replaceIn}
+import calc.{Outcome, Blank, Value, Defined, Function, Plotted, Failed, evaluate, Piece, Kind, Plain, Number, Constant, UserFunction, Builtin, Reference, Comment, pieces}
+import plotview.{Turn, drawn}
+import help.{examples, linesOf, shifted, snippet, helpView}
+import display.{shown, tall, computed, named}
+
+struct State {
+  pub text: String = linesOf(examples.get(0)).join("\n")
+  pub help: Bool = false
+}
+
+// A drag on a surface as it began: where, and how the surface was turned then.
+struct Grab {
+  line: Int
+  x: Float
+  y: Float
+  turn: Turn
+}
+
+// Where to put the caret after the next view: a line and a character in it (-1: its end).
+struct Caret {
+  line: Int
+  at: Int = -1
+}
+
+let rowHeight = 28
+// Menlo's advance is 0.602 em; the editor's text is 14px.
+let charWidth = 8.43
+
+pub async func main() -> Result<Unit, String> {
+  let! panel = (await grant.panel())?
+  let store = (await grant.storage())?
+  let start = await saved(store)
+  let! lines = start.text.split("\n")
+  let! helpOpen = start.help
+  let! lastSave = time.now()
+  let! caret: Option<Caret> = Some(Caret(lines.size() - 1))
+  let! outcomes = evaluate(lines.join("\n"))
+  let! turns: Map<Int, Turn> = [:]
+  let! grab: Option<Grab> = None
+  let! redraw = true
+  // Undo and redo: the lines as they were. Typing within a moment is one step.
+  let! undo: Array<Array<String>> = []
+  let! redo: Array<Array<String>> = []
+  let! lastEdit = 0
+  while true {
+    if redraw { await panel.show(view(lines, outcomes, turns, helpOpen)) }
+    redraw = true
+    if caret == Some(let c) {
+      let line = c.line.clamp(0, lines.size() - 1)
+      let size = lines.get(line).chars().size()
+      await panel.focus("l${line}", at: if c.at < 0 { size } else { c.at.min(size) })
+      caret = None
+    }
+    let before = lines
+    let! stepped = false
+    let! edit: Option<Rewrite> = None
+    match await panel.next!() {
+      // Cmd+Z undoes, Cmd+Shift+Z and Cmd+Y redo; in a field or with none focused.
+      Key(_, let key, let shift, true) when key.lower() == "z" || key.lower() == "y" => {
+        let back = key.lower() == "z" && !shift
+        let from = if back { undo } else { redo }
+        if from.last() == Some(let to) {
+          if back {
+            undo.dropLast!()
+            redo.append!(lines)
+          } else {
+            redo.dropLast!()
+            undo.append!(lines)
+          }
+          caret = Some(Caret(firstDifference(lines, to)))
+          lines = to
+          stepped = true
+          lastEdit = 0
+        }
+      }
+      Changed(let id, let text) => match lineOf(id) {
+        Some(let i) when i < lines.size() => { lines = lines.set(i, text) }
+        _ => {}
+      }
+      // Enter splits the line at the caret, in place of what was selected in it.
+      Submitted(let id, _) => {
+        let c = await panel.caret()
+        if c.id == id { edit = Some(replaceIn(lines, [Reach(id, c.start, id, c.end)], "\n", lineOf)) }
+      }
+      // Typing, deleting or pasting over a selection across lines; several lines pasted into one.
+      Replaced(let ranges, let text) => { edit = Some(replaceIn(lines, ranges, text, lineOf)) }
+      Key(let id, let key, _, _) => match lineOf(id) {
+        Some(let i) => {
+          let last = lines.size() - 1
+          match key {
+            "Up" => if i > 0 { caret = Some(Caret(i - 1)) }
+            "Down" => if i < last { caret = Some(Caret(i + 1)) }
+            "Left" => if i > 0 { caret = Some(Caret(i - 1)) }
+            "Right" => if i < last { caret = Some(Caret(i + 1, at: 0)) }
+            // Backspace at the start of a line joins it to the one above; Delete at its end, the one below.
+            "Backspace" => if i > 0 { edit = Some(replaceIn(lines, [Reach("l${i - 1}", lines.get(i - 1).chars().size(), id, 0)], "", lineOf)) }
+            "Delete" => if i < last { edit = Some(replaceIn(lines, [Reach(id, lines.get(i).chars().size(), "l${i + 1}", 0)], "", lineOf)) }
+            _ => {}
+          }
+        }
+        None => {}
+      }
+      Clicked("help") => { helpOpen = !helpOpen }
+      Clicked(let action) => match action.splitOnce(" ") {
+        Some(let s) when s.before == "line" => { caret = Some(Caret(s.after.toInt() ?? 0)) }
+        // An example after the text, its $N moved down with it; or in place of the text.
+        // A snippet of the help, after the last line.
+        Some(let s) when s.before == "snip" => if snippet(s.after.toInt() ?? -1) == Some(let added) {
+          let! kept = lines
+          while kept.size() > 0 && kept.last() == Some("") { kept.dropLast!() }
+          lines = kept.concat(added)
+          caret = Some(Caret(lines.size() - 1))
+        }
+        Some(let s) when s.before == "add" || s.before == "open" => if examples.at(s.after.toInt() ?? -1) == Some(let e) {
+          if s.before == "open" {
+            lines = linesOf(e)
+          } else {
+            let! kept = lines
+            while kept.size() > 0 && kept.last() == Some("") { kept.dropLast!() }
+            if kept.size() > 0 { kept.append!("") }
+            let by = kept.size()
+            lines = kept.concat(linesOf(e).map(l => shifted(l, by)))
+          }
+          caret = Some(Caret(lines.size() - 1))
+        }
+        _ => if action == "add" {
+          if lines.last() != Some("") { lines.append!("") }
+          caret = Some(Caret(lines.size() - 1))
+        }
+      }
+      // The mouse over a chart: only the chart is drawn again.
+      Hovered(let action, let h) => {
+        redraw = false
+        if action.stripPrefix("graph ").map(n => n.toInt()).flat() == Some(let i) && outcomes.at(i) == Some(Plotted(let c)) {
+          await panel.update("chart${i}", drawn(i, c, if h.done { None } else { Some(h.x) }, Turn()))
+        }
+      }
+      // A drag on a surface turns it.
+      Dragged(let action, let d) => {
+        redraw = false
+        if action.stripPrefix("turn ").map(n => n.toInt()).flat() == Some(let i) && outcomes.at(i) == Some(Plotted(let c)) {
+          let start = match grab {
+            Some(let g) when g.line == i => g
+            _ => Grab(i, d.x, d.y, turns.get(i, default: Turn()))
+          }
+          grab = if d.done { None } else { Some(start) }
+          let turn = Turn(yaw: start.turn.yaw - (d.x - start.x) * 0.01, pitch: math.clamp(start.turn.pitch + (d.y - start.y) * 0.01, 0.0, 1.55))
+          turns.set!(i, turn)
+          await panel.update("chart${i}", drawn(i, c, None, turn))
+        }
+      }
+      Restarting => (await store.writeText("state.json", json.encode(State(text: lines.join("\n"), help: helpOpen))))?
+      Closed => {
+        (await store.writeText("state.json", json.encode(State(text: lines.join("\n"), help: helpOpen))))?
+        return Ok(())
+      }
+      _ => {}
+    }
+    if edit == Some(let done) {
+      lines = done.lines
+      caret = Some(Caret(done.line, at: done.at))
+    }
+    if lines != before {
+      outcomes = evaluate(lines.join("\n"))
+      if !stepped {
+        // A new step after a pause, or when lines come or go; typing on adds to the last one.
+        if time.now() - lastEdit > 1000 || lines.size() != before.size() || undo.size() == 0 {
+          undo.append!(before)
+          if undo.size() > 300 { undo = undo.slice(undo.size() - 300, undo.size()) }
+        }
+        redo = []
+        lastEdit = time.now()
+      }
+    }
+    if lines != before && time.now() - lastSave > 1500 {
+      lastSave = time.now()
+      (await store.writeText("state.json", json.encode(State(text: lines.join("\n"), help: helpOpen))))?
+    }
+  }
+  Ok(())
+}
+
+async func saved(store: Folder) -> State {
+  let text = (await store.readText("state.json")).ok() ?? ""
+  let read: Option<State> = json.decode(text)
+  read ?? State()
+}
+
+func lineOf(id: String) -> Option<Int> {
+  id.stripPrefix("l").map(n => n.toInt()).flat()
+}
+
+func view(lines: Array<String>, outcomes: Array<Outcome>, turns: Map<Int, Turn>, helpOpen: Bool) -> Item {
+  // The names the person gave, coloured wherever they are written.
+  let! constants: Set<String> = setOf([])
+  let! functions: Set<String> = setOf([])
+  for let o in outcomes {
+    match o {
+      Defined(let n, _) => constants.add!(n)
+      Function(let n, _) => functions.add!(n)
+      _ => {}
+    }
+  }
+  let colours = Names(constants, functions)
+  let editor = el("div.flex-1.relative.flex.flex-col", [
+    el("div#scroll.flex-1.overflow-auto", Array.zip(lines, outcomes).enumerate().map(z => row(z.index, z.item.left, z.item.right, turns.get(z.index, default: Turn()), colours))
+      .append(el("div.flex-1.flex", [el("div.shrink-0.bg-stone-50.border-r.border-stone-200", []).css("width: 44px")]).css("min-height: 120px").on("add"))).cls("flex flex-col"),
+    // The help button, in the top right corner over the lines.
+    if helpOpen {
+      span("span", "")
+    } else {
+      el("button.bare.absolute.top-3.right-4.flex.items-center.gap-2.pl-1.pr-3.py-1.rounded-full.bg-indigo-600.text-white.shadow-md.hover:bg-indigo-700.select-none", [
+        span("span.flex.items-center.justify-center.size-5.rounded-full.bg-white.text-indigo-700.text-xs.font-bold", "?"),
+        span("span.text-xs.font-semibold", "Help & examples"),
+      ]).on("help")
+    },
+  ])
+  el("div.flex.h-screen.bg-white", if helpOpen { [editor, helpView()] } else { [editor] })
+}
+
+struct Names {
+  constants: Set<String>
+  functions: Set<String>
+}
+
+func pieceClasses(k: Kind) -> String {
+  match k {
+    Plain => "text-stone-800"
+    Number => "text-stone-800"
+    Constant => "text-indigo-700 font-bold"
+    UserFunction => "text-amber-700 font-bold"
+    Builtin => "text-sky-700"
+    Reference => "text-teal-600 font-bold"
+    Comment => "text-stone-400"
+  }
+}
+
+func row(i: Int, line: String, o: Outcome, turn: Turn, names: Names) -> Item {
+  let hint = if i == 0 && line == "" { "Type a calculation, e.g. 2 * (3 + 4)" } else { "" }
+  // As wide as its text, or its hint while it is empty: a field wraps what does not fit.
+  let visible = if line == "" { hint } else { line }
+  let width = math.ceil(visible.chars().size().toFloat() * charWidth).toInt() + 8
+  let w = width.max(12)
+  // The field's own text is transparent; under it lies the same line in colours. The caret
+  // and the selection are the field's.
+  let field = field("input#l${i}", "", value: line)
+    .cls("bare font-mono text-sm absolute")
+    .css("left: 0; top: 0; width: ${w}px; height: ${rowHeight}px; line-height: ${rowHeight}px; color: transparent; caret-color: #1c1917")
+    .joined()
+  let coloured = if line == "" { [span("span.text-stone-400", hint)] } else { pieces(line, names.constants, names.functions).map(p => span("span", p.text).cls(pieceClasses(p.kind))) }
+  let under = el("div.font-mono.text-sm.absolute.select-none", coloured)
+    .css("left: 0; top: 0; width: ${w}px; height: ${rowHeight}px; line-height: ${rowHeight}px; white-space: pre")
+  let input = el("div.relative.shrink-0", [under, field]).css("width: ${w}px; height: ${rowHeight}px")
+  let result = match o {
+    Blank => span("span", "")
+    Value(let v) when !tall(v) => shown(v, computed)
+    Defined(_, let v) when !tall(v) => shown(v, named)
+    Value(_) | Defined(_, _) => span("span", "")
+    Plotted(_) => span("span", "")
+    Function(let n, let params) => span("span.px-2.rounded-md.bg-amber-50.text-amber-800.font-mono.text-sm.font-semibold.whitespace-nowrap", "ƒ ${n}(${params.join(", ")})")
+    Failed(let why) => span("span.text-xs.italic.text-rose-400.truncate", why).tip(why)
+  }
+  el("div.flex.items-start.pr-4.shrink-0", [
+    // The line's number, in a gutter down the left side.
+    span("div.self-stretch.shrink-0.mr-3.pr-2.text-right.font-mono.text-xs.text-stone-400.bg-stone-50.border-r.border-stone-200.select-none.cursor-pointer", "${i + 1}")
+      .css("width: 44px; line-height: ${rowHeight}px")
+      .on("line ${i}"),
+    el("div.flex-1.flex.flex-col", [
+      el("div.flex.items-start", [
+        input,
+        el("div.ml-3.flex.items-center.select-none", [result]).css("min-height: ${rowHeight}px"),
+        el("div.flex-1.self-stretch.cursor-text", []).css("min-height: ${rowHeight}px").on("line ${i}"),
+      ]),
+    ].concat(match o {
+      // What does not fit in a line goes under it: a chart, a matrix, a tensor of 3 axes.
+      Plotted(let c) => [el("div.pb-3.pt-1.select-none", [drawn(i, c, None, turn)])]
+      Value(let v) when tall(v) => [el("div.pb-2.select-none", [shown(v, computed)])]
+      Defined(_, let v) when tall(v) => [el("div.pb-2.select-none", [shown(v, named)])]
+      _ => []
+    })),
+  ]).css("min-height: ${rowHeight}px")
+}
+
+// The first line where two texts differ: where the caret goes after undo.
+func firstDifference(a: Array<String>, b: Array<String>) -> Int {
+  for let i in 0..a.size().min(b.size()) {
+    if a.get(i) != b.get(i) { return i }
+  }
+  a.size().min(b.size()).max(1) - 1
+}

@@ -1,0 +1,24 @@
+// What a line that draws gives: lines or points in a plane, or a surface in space.
+
+// One line of a chart: its points.
+pub struct Series {
+  name: String      // what it is: the expression it was drawn from
+  axis: String
+  xs: Array<Float>
+  ys: Array<Float>
+}
+
+// Heights over a grid: z has a row for each of ys and a column for each of xs.
+pub struct Grid {
+  xName: String
+  yName: String
+  xs: Array<Float>
+  ys: Array<Float>
+  z: Array<Float>
+}
+
+pub enum Chart {
+  Lines(Array<Series>)
+  Dots(Array<Series>)
+  Surface(Grid)
+}

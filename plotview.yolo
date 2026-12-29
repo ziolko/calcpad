@@ -1,0 +1,293 @@
+// Charts drawn: lines and points on a canvas with axes, a surface as an SVG picture
+// turned by dragging.
+import std/math
+import std/ui/item.{Item, Shape, Label, el, span, canvas, svg, line, box, circle}
+import chart.{Chart, Series, Grid, Lines, Dots, Surface}
+import number.{show}
+
+pub let width = 560.0
+pub let height = 280.0
+let left = 60.0
+let right = 14.0
+let top = 12.0
+let bottom = 26.0
+
+let colors: Array<Int> = [0x2563EBFF, 0xDC2626FF, 0x059669FF, 0xD97706FF, 0x7C3AEDFF, 0xDB2777FF, 0x0891B2FF]
+
+// How a surface is turned: about the vertical axis, and how far it is seen from above.
+pub struct Turn {
+  pub yaw: Float = 0.6
+  pub pitch: Float = 0.55
+}
+
+struct Range {
+  lo: Float
+  hi: Float
+}
+
+func finite(xs: Array<Float>) -> Array<Float> { xs.filter(x => math.isFinite(x)) }
+
+func rangeOf(xs: Array<Float>) -> Range {
+  let ok = finite(xs)
+  let lo = ok.min() ?? 0.0
+  let hi = ok.max() ?? 1.0
+  if hi - lo < 1.0e-12 {
+    let pad = if math.abs(lo) > 1.0e-12 { math.abs(lo) * 0.1 } else { 1.0 }
+    Range(lo - pad, hi + pad)
+  } else {
+    Range(lo, hi)
+  }
+}
+
+// The range of values, without the few that run off far (tan near pi/2, 1/x near 0).
+func robust(xs: Array<Float>) -> Range {
+  let all = rangeOf(xs)
+  let ok = finite(xs).sorted()
+  if ok.size() < 20 { return all }
+  let lo = ok.get(ok.size() / 50)
+  let hi = ok.get(ok.size() - 1 - ok.size() / 50)
+  if hi - lo > 1.0e-12 && all.hi - all.lo > 20.0 * (hi - lo) {
+    let pad = (hi - lo) * 0.15
+    Range(lo - pad, hi + pad)
+  } else {
+    let pad = (all.hi - all.lo) * 0.05
+    Range(all.lo - pad, all.hi + pad)
+  }
+}
+
+// Round values for the marks on an axis, about `count` of them.
+func ticks(r: Range, count: Int) -> Array<Float> {
+  let raw = (r.hi - r.lo) / count.toFloat()
+  let mag = math.pow(10.0, math.floor(math.log10(raw)))
+  let f = raw / mag
+  let step = mag * (if f < 1.5 { 1.0 } else { if f < 3.5 { 2.0 } else { if f < 7.5 { 5.0 } else { 10.0 } } })
+  let first = math.ceil(r.lo / step)
+  let k = math.floor((r.hi - r.lo) / step).toInt() + 2
+  Array.generate(k, i => (first + i.toFloat()) * step).filter(t => t >= r.lo - step * 1.0e-6 && t <= r.hi + step * 1.0e-6).map(t => if math.abs(t) < step * 1.0e-9 { 0.0 } else { t })
+}
+
+struct Frame {
+  xr: Range
+  yr: Range
+}
+
+impl Frame {
+  func px(x: Float) -> Float { left + (x - self.xr.lo) / (self.xr.hi - self.xr.lo) * (width - left - right) }
+
+  func py(y: Float) -> Float { height - bottom - (y - self.yr.lo) / (self.yr.hi - self.yr.lo) * (height - top - bottom) }
+
+  func xAt(px: Float) -> Float { self.xr.lo + (px - left) / (width - left - right) * (self.xr.hi - self.xr.lo) }
+
+  func inside(y: Float) -> Bool { math.isFinite(y) && y >= self.yr.lo && y <= self.yr.hi }
+}
+
+func label(x: Float) -> String {
+  let t = show(x)
+  if t.chars().size() > 9 { show(math.round(x * 1000.0) / 1000.0) } else { t }
+}
+
+// A chart of the line with this number; hover: where the mouse is on it, from its left edge.
+pub func drawn(i: Int, c: Chart, hover: Option<Float>, turn: Turn) -> Item {
+  match c {
+    Lines(let s) => flat(i, s, false, hover)
+    Dots(let s) => flat(i, s, true, hover)
+    Surface(let g) => surface(i, g, turn)
+  }
+}
+
+func flat(i: Int, series: Array<Series>, dots: Bool, hover: Option<Float>) -> Item {
+  let fr = Frame(rangeOf(series.flatMap(s => s.xs)), robust(series.flatMap(s => s.ys)))
+  let! shapes: Array<Shape> = [box(0.0, 0.0, width, height, 0xFFFFFFFF, stroke: 0xE7E5E4FF)]
+  let! labels: Array<Label> = []
+  for let t in ticks(fr.xr, 8) {
+    let x = fr.px(t)
+    shapes.append!(line([x, top, x, height - bottom], if t == 0.0 { 0xA8A29EFF } else { 0xF0EEEBFF }, width: 1.0))
+    let words = label(t)
+    labels.append!(Label(x - words.chars().size().toFloat() * 3.2, height - bottom + 6.0, words, color: 0x78716CFF, size: 11.0))
+  }
+  for let t in ticks(fr.yr, 5) {
+    let y = fr.py(t)
+    shapes.append!(line([left, y, width - right, y], if t == 0.0 { 0xA8A29EFF } else { 0xF0EEEBFF }, width: 1.0))
+    let words = label(t)
+    labels.append!(Label(left - 8.0 - words.chars().size().toFloat() * 6.4, y - 7.0, words, color: 0x78716CFF, size: 11.0))
+  }
+  for Indexed(let k, let s) in series.enumerate() {
+    let color = colors.get(k % colors.size())
+    if dots {
+      for let z in Array.zip(s.xs, s.ys) {
+        if fr.inside(z.right) { shapes.append!(circle(fr.px(z.left), fr.py(z.right), 3.0, color)) }
+      }
+    } else {
+      // A line breaks where the values are missing or run off the chart.
+      let! points: Array<Float> = []
+      for let z in Array.zip(s.xs, s.ys) {
+        if fr.inside(z.right) {
+          points = points.concat([fr.px(z.left), fr.py(z.right)])
+        } else {
+          if points.size() >= 4 { shapes.append!(line(points, color, width: 2.0)) }
+          points = []
+        }
+      }
+      if points.size() >= 4 { shapes.append!(line(points, color, width: 2.0)) }
+      if points.size() == 2 { shapes.append!(circle(points.get(0), points.get(1), 2.0, color)) }
+    }
+  }
+  // Which line is which, when there are several: their names in their colours.
+  if series.size() > 1 {
+    let! lx = left + 10.0
+    for Indexed(let k, let s) in series.enumerate() {
+      let color = colors.get(k % colors.size())
+      shapes.append!(box(lx, top + 8.0, 10.0, 3.0, color))
+      labels.append!(Label(lx + 14.0, top + 2.0, s.name, color: color, size: 11.0))
+      lx += 24.0 + s.name.chars().size().toFloat() * 6.6
+    }
+  }
+  if hover == Some(let hx) && hx >= left && hx <= width - right {
+    let x = fr.xAt(hx)
+    shapes.append!(line([hx, top, hx, height - bottom], 0x78716CA0, width: 1.0))
+    // One line for the variable, then one for each line of the chart, in its colour.
+    let! rows: Array<Label> = []
+    let! widest = 0
+    let first = "${series.get(0).axis} = ${label(x)}"
+    rows.append!(Label(0.0, 0.0, first, color: 0xFFFFFFFF, size: 11.0, bold: true))
+    widest = first.chars().size()
+    for Indexed(let k, let s) in series.enumerate() {
+      if nearest(s.xs, x) == Some(let at) {
+        let y = s.ys.get(at)
+        let color = colors.get(k % colors.size())
+        if fr.inside(y) { shapes.append!(circle(fr.px(s.xs.get(at)), fr.py(y), 4.5, color, stroke: 0xFFFFFFFF, width: 1.5)) }
+        let words = "${s.name} = ${label(y)}"
+        rows.append!(Label(0.0, 0.0, words, color: if series.size() > 1 { lighter(color) } else { 0xFFFFFFFF }, size: 11.0))
+        widest = widest.max(words.chars().size())
+      }
+    }
+    let w = widest.toFloat() * 6.2 + 16.0
+    let h = rows.size().toFloat() * 15.0 + 8.0
+    let wanted = if hx + 12.0 + w > width - right { hx - 12.0 - w } else { hx + 12.0 }
+    let bx = math.clamp(wanted, 2.0, width - w - 2.0)
+    let by = top + (if series.size() > 1 { 24.0 } else { 4.0 })
+    shapes.append!(box(bx, by, w, h, 0x1C1917E6, radius: 4.0))
+    for Indexed(let r, let l) in rows.enumerate() {
+      labels.append!(Label(...l, x: bx + 8.0, y: by + 4.0 + r.toFloat() * 15.0))
+    }
+  }
+  el("div#chart${i}.rounded-md.overflow-hidden.border.border-stone-200", [
+    canvas("div", width, height, shapes, labels).onHover("graph ${i}"),
+  ]).css("width: ${width + 2.0}px")
+}
+
+func nearest(xs: Array<Float>, x: Float) -> Option<Int> {
+  let! best: Option<Int> = None
+  let! dist = math.infinity
+  for Indexed(let i, let v) in xs.enumerate() {
+    if math.abs(v - x) < dist {
+      dist = math.abs(v - x)
+      best = Some(i)
+    }
+  }
+  best
+}
+
+// --- surface ---
+
+struct P3 {
+  x: Float
+  y: Float
+  z: Float
+}
+
+// The colour of a height from 0 to 1 (low blue, through green, to yellow), made lighter or darker.
+func heat(t: Float, light: Float) -> String {
+  let stops: Array<Array<Float>> = [[68.0, 1.0, 84.0], [59.0, 82.0, 139.0], [33.0, 145.0, 140.0], [94.0, 201.0, 98.0], [253.0, 231.0, 37.0]]
+  let s = math.clamp(t, 0.0, 1.0) * 4.0
+  let k = math.floor(s).toInt().min(3)
+  let f = s - k.toFloat()
+  let a = stops.get(k)
+  let b = stops.get(k + 1)
+  let parts = Array.generate(3, c => {
+    let v = (a.get(c) + (b.get(c) - a.get(c)) * f) * light
+    math.clamp(math.round(v), 0.0, 255.0).toInt()
+  })
+  "#${parts.map(hex2).join("")}"
+}
+
+func hex2(n: Int) -> String {
+  let digits = "0123456789abcdef".chars()
+  String.fromChars([digits.get(n / 16), digits.get(n % 16)])
+}
+
+func surface(i: Int, g: Grid, turn: Turn) -> Item {
+  let cols = g.xs.size()
+  let rows = g.ys.size()
+  let zr = rangeOf(g.z)
+  let cy = math.cos(turn.yaw)
+  let sy = math.sin(turn.yaw)
+  let cp = math.cos(turn.pitch)
+  let sp = math.sin(turn.pitch)
+  // As large as fits whole however it is turned up or down.
+  let half = 0.6 * math.abs(cp) + 1.42 * math.abs(sp)
+  let scale = math.min((height / 2.0 - 10.0) / half, width / 2.0 / 1.45)
+  // A point of the box -1..1 by -1..1 by -0.6..0.6 turned towards the eye: x right, y up, z towards the eye.
+  let eye: (Float, Float, Float) -> P3 = (x, y, z) => {
+    let x1 = x * cy - y * sy
+    let y1 = x * sy + y * cy
+    P3(width / 2.0 + x1 * scale, height / 2.0 - (z * cp + y1 * sp) * scale, z * sp - y1 * cp)
+  }
+  let hz: (Float) -> Float = z => (z - zr.lo) / (zr.hi - zr.lo) * 1.2 - 0.6
+  let gx: (Int) -> Float = c => (c.toFloat() / (cols - 1).toFloat()) * 2.0 - 1.0
+  let gy: (Int) -> Float = r => (r.toFloat() / (rows - 1).toFloat()) * 2.0 - 1.0
+  let corner: (Int, Int) -> P3 = (r, c) => eye(gx(c), gy(r), hz(g.z.get(r * cols + c)))
+  // The floor of the box and its edges standing up.
+  let floor = [eye(-1.0, -1.0, -0.6), eye(1.0, -1.0, -0.6), eye(1.0, 1.0, -0.6), eye(-1.0, 1.0, -0.6)]
+  let! parts: Array<String> = [
+    "<polygon points=\"${floor.map(p => "${p.x},${p.y}").join(" ")}\" fill=\"#f5f5f4\" stroke=\"#d6d3d1\" stroke-width=\"1\"/>",
+  ]
+  // The quads of the surface, the farthest first.
+  let! quads: Array<Quad> = []
+  for let r in 0..rows - 1 {
+    for let c in 0..cols - 1 {
+      let zs = [g.z.get(r * cols + c), g.z.get(r * cols + c + 1), g.z.get((r + 1) * cols + c + 1), g.z.get((r + 1) * cols + c)]
+      if zs.all(z => math.isFinite(z)) {
+        let ps = [corner(r, c), corner(r, c + 1), corner(r + 1, c + 1), corner(r + 1, c)]
+        let depth = (ps.get(0).z + ps.get(1).z + ps.get(2).z + ps.get(3).z) / 4.0
+        // Light from the eye: the more the quad faces it, the lighter.
+        let ax = ps.get(2).x - ps.get(0).x
+        let ay = ps.get(2).y - ps.get(0).y
+        let az = ps.get(2).z - ps.get(0).z
+        let bx = ps.get(3).x - ps.get(1).x
+        let by = ps.get(3).y - ps.get(1).y
+        let bz = ps.get(3).z - ps.get(1).z
+        let nx = ay * bz - az * by
+        let ny = az * bx - ax * bz
+        let nz = (ax * by - ay * bx) / scale
+        let len = math.sqrt(nx * nx / (scale * scale) + ny * ny / (scale * scale) + nz * nz)
+        let facing = if len > 0.0 { math.abs(nz) / len } else { 1.0 }
+        let t = ((zs.get(0) + zs.get(1) + zs.get(2) + zs.get(3)) / 4.0 - zr.lo) / (zr.hi - zr.lo)
+        let fill = heat(t, 0.55 + 0.45 * facing)
+        quads.append!(Quad(depth, "<polygon points=\"${ps.map(p => "${round1(p.x)},${round1(p.y)}").join(" ")}\" fill=\"${fill}\" stroke=\"${fill}\" stroke-width=\"0.6\" stroke-linejoin=\"round\"/>"))
+      }
+    }
+  }
+  for let q in quads.sortedBy(q => q.depth) { parts.append!(q.text) }
+  let text = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${width} ${height}\">${parts.join("")}</svg>"
+  el("div#chart${i}.flex.flex-col.gap-1", [
+    el("div.rounded-md.overflow-hidden.border.border-stone-200.bg-white.cursor-grab", [svg("div", width, height, text)]).css("width: ${width + 2.0}px").onDrag("turn ${i}"),
+    span("div.text-xs.text-stone-400.font-mono", "${g.xName} ${label(g.xs.get(0))} … ${label(g.xs.get(cols - 1))}   ${g.yName} ${label(g.ys.get(0))} … ${label(g.ys.get(rows - 1))}   z ${label(zr.lo)} … ${label(zr.hi)}   ·   drag to turn"),
+  ])
+}
+
+struct Quad {
+  depth: Float
+  text: String
+}
+
+func round1(x: Float) -> String { show(math.round(x * 10.0) / 10.0).replace("\u{2009}", "") }
+
+// A colour of a line made lighter, to read on the dark tooltip.
+func lighter(c: Int) -> Int {
+  let r = (c >> 24) & 255
+  let g = (c >> 16) & 255
+  let b = (c >> 8) & 255
+  let up: (Int) -> Int = v => v + (255 - v) * 45 / 100
+  (up(r) << 24) | (up(g) << 16) | (up(b) << 8) | 255
+}

@@ -1,0 +1,226 @@
+// The help beside the editor: what can be written, the keys, and examples to add or open.
+import std/ui/item.{Item, el, span, text}
+
+pub struct Example {
+  name: String
+  about: String
+  text: String
+}
+
+pub let examples: Array<Example> = [
+  Example("Ski trip", "what each person pays, in one vector", `
+    # Ski trip: 4 people, 6 days
+    people = 4
+    days = 6
+    route = 2 * 820                                # km there and back
+    fuel = route / 100 * 7.5 * 1.65                # l/100 km, price per litre
+    stay = days * 120
+    passes = [52, 52, 41, 0] * days                # adult, adult, junior, child
+    each = (fuel + stay) / people + passes
+    sum(each)                                      # in total
+    `),
+  Example("Painting a room", "how much paint and how many cans, $ and ceil", `
+    # Painting a room 4.2 × 3.5 m, 2.6 m high
+    walls = 2 * (4.2 + 3.5) * 2.6 - 0.9 * 2 - 1.5 * 1.4   # without the door and window
+    paint(m2, coats) = m2 * coats / 10             # a litre covers 10 m²
+    paint(walls, 2)
+    ceil($ / 2.5)                                  # 2.5 l cans
+    $ * 24                                         # cost
+    `),
+  Example("Saving up", "compound interest, two curves on a chart", `
+    # Saving for a down payment
+    monthly = 400
+    rate = 5%
+    balance(m) = monthly * ((1 + rate / 12)^m - 1) / (rate / 12)
+    balance(36)                                    # after 3 years
+    balance(36) - 36 * monthly                     # of which interest
+    plot([balance(m), monthly * m], m = 0..60)     # with interest and without
+    `),
+  Example("Restaurant bill", "tip and split, sum since the blank line", `
+    # The bill: what everyone ordered
+    18
+    14
+    21
+    12
+    sum                                            # since the blank line
+    $ * 15%                                        # tip
+    ($6 + $) / 4                                   # each, split evenly
+    `),
+  Example("Fitting a line", "matrices, solve, a model fitted to data", `
+    # Fitting a line to measurements (least squares)
+    t = [0, 1, 2, 3, 4, 5]                         # time [s]
+    h = [1.2, 2.9, 5.1, 7.2, 8.8, 11.1]            # height [m]
+    X = [ones(6), t]'
+    w = solve(X' @ X, X' @ h)                      # [start, speed]
+    model(x) = w[0] + w[1] * x
+    model(10)                                      # forecast at 10 s
+    sqrt(mean((h - X @ w)^2))                      # mean error
+    plot(t, [h, X @ w])                            # measurements and the line
+    `),
+  Example("Rotation in space", "a rotation matrix, @, det", `
+    # Rotating points by 30° about the z axis
+    angle = 30 * pi / 180
+    R = [cos(angle), -sin(angle), 0; sin(angle), cos(angle), 0; 0, 0, 1]
+    P = [1, 0, 0; 0, 1, 0; 1, 1, 1]'               # points in columns
+    R @ P
+    det(R)                                         # a rotation keeps volume
+    `),
+  Example("Ripples", "a 3D surface: drag it to turn", `
+    # Ripples on water
+    r(x, y) = sqrt(x^2 + y^2)
+    plot3(sin(r(x, y)) / r(x, y), x = -10..10, y = -10..10)
+    plot(sin(x) / x, x = -20..20)
+    `),
+]
+
+// The lines of an example.
+pub func linesOf(e: Example) -> Array<String> {
+  let! out = e.text.lines()
+  while out.size() > 0 && out.get(0).trim() == "" { out = out.slice(1, out.size()) }
+  while out.last() == Some("") { out.dropLast!() }
+  out
+}
+
+// A line with each $N moved by `by` lines, for an example put below other lines.
+pub func shifted(line: String, by: Int) -> String {
+  let cs = line.chars()
+  let! out: Array<Char> = []
+  let! i = 0
+  while i < cs.size() {
+    let c = cs.get(i)
+    if c == '#' {
+      return "${String.fromChars(out)}${String.fromChars(cs.slice(i, cs.size()))}"
+    }
+    out.append!(c)
+    i += 1
+    if c == '$' {
+      let start = i
+      while i < cs.size() && cs.get(i).isAsciiDigit() { i += 1 }
+      if i > start {
+        let n = (String.fromChars(cs.slice(start, i)).toInt() ?? 0) + by
+        out = out.concat(n.toString().chars())
+      }
+    }
+  }
+  String.fromChars(out)
+}
+
+struct Tip {
+  code: String
+  says: String
+  adds: Bool = true     // whether a click puts it in the sheet: it works by itself
+}
+
+struct Section {
+  title: String
+  tips: Array<Tip>
+}
+
+let sections: Array<Section> = [
+  Section("Basics", [
+    Tip("2 * (3 + 4)\n2^10\n7 mod 3", "arithmetic, power, remainder"),
+    Tip("1200 * 23%", "percent: 23% is 0.23"),
+    Tip("# a comment", "the rest of the line is ignored"),
+  ]),
+  Section("Constants and functions", [
+    Tip("price = 120", "a constant: a name for the lines below"),
+    Tip("gross(x) = x * 1.23\ngross(120)", "your own function; it sees the constants above it"),
+    Tip("2pi\n3(4 + 5)", "multiplication without a sign"),
+  ]),
+  Section("References", [
+    Tip("$", "the result of the last line that has one (also ans)", adds: false),
+    Tip("$3", "the result of line 3 (the numbers on the left)", adds: false),
+    Tip("sum", "the sum of the results since the last blank line", adds: false),
+  ]),
+  Section("Vectors and matrices", [
+    Tip("v = [1, 2, 3]\nm = [1, 2; 3, 4]", "a vector; a matrix (a semicolon ends a row)"),
+    Tip("[1, 2; 3, 4] * 10\n[1, 2; 3, 4] + [10, 20]", "+ - * / ^ work element by element"),
+    Tip("[1, 2; 3, 4] @ [1, 0; 1, 1]\n[1, 2; 3, 4]'", "matrix product; transpose"),
+    Tip("m[0, 1]   m[:, 0]   v[1:3]   v[-1]", "indices from 0: element, column, slice, last", adds: false),
+    Tip("det inv solve(A, b) rank trace diag", "linear algebra", adds: false),
+    Tip("eye(3)\nzeros(2, 3)\nrange(5)\nlinspace(0, 1, 5)", "making them; also ones and fill"),
+    Tip("reshape transpose permute flatten outer cross dot norm", "shapes and products", adds: false),
+    Tip("sum(t) sum(t, 0) prod mean min max shape size ndim", "of all the numbers, or along an axis", adds: false),
+  ]),
+  Section("Functions", [
+    Tip("sqrt abs round floor ceil sign", "on every element; round(x, 2) to two places", adds: false),
+    Tip("ln log log2 exp sin cos tan asin acos atan", "log is base 10; angles in radians", adds: false),
+    Tip("pi e tau", "constants", adds: false),
+  ]),
+  Section("Charts", [
+    Tip("plot(x^2, x = -2..2)", "a curve; name its variable as you like"),
+    Tip("plot([sin(t), cos(t)], t = 0..tau)", "several curves at once"),
+    Tip("scatter([1, 2, 3, 4], [3, 1, 4, 2])", "points; plot(ys) and plot(xs, ys) draw lines"),
+    Tip("plot3(x * y, x = -1..1, y = -1..1)", "a surface: drag it to turn"),
+  ]),
+  Section("Keys", [
+    Tip("Enter", "splits the line at the caret", adds: false),
+    Tip("Cmd+A twice", "selects the line, then all lines", adds: false),
+    Tip("Cmd+Z, Cmd+Shift+Z", "undo, redo", adds: false),
+    Tip("Backspace at a line's start", "joins it to the line above", adds: false),
+  ]),
+]
+
+// The lines a click on tip number k (counted through all sections) adds to the sheet.
+pub func snippet(k: Int) -> Option<Array<String>> {
+  let tips = sections.flatMap(s => s.tips)
+  match tips.at(k) {
+    Some(let t) when t.adds => Some(t.code.split("\n"))
+    _ => None
+  }
+}
+
+func numbered() -> Array<Array<Indexed<Tip>>> {
+  let! out: Array<Array<Indexed<Tip>>> = []
+  let! k = 0
+  for let s in sections {
+    let! these: Array<Indexed<Tip>> = []
+    for let t in s.tips {
+      these.append!(Indexed(k, t))
+      k += 1
+    }
+    out.append!(these)
+  }
+  out
+}
+
+func tipView(t: Indexed<Tip>) -> Item {
+  let code = span("div.font-mono.text-xs.rounded-md.px-2.py-1", t.item.code).css("white-space: pre-wrap")
+  let body = el("div.flex.flex-col.gap-1", [
+    if t.item.adds {
+      el("div.flex.items-start.gap-2.rounded-md.bg-indigo-50.text-indigo-900.hover:bg-indigo-100.cursor-pointer", [
+        el("div.flex-1", [code]),
+        span("div.text-xs.text-indigo-400.px-2.py-1", "+ add"),
+      ]).on("snip ${t.index}").tip("Add to the end of your sheet")
+    } else {
+      el("div.rounded-md.bg-stone-100.text-stone-700", [code])
+    },
+    span("div.text-xs.text-stone-500.px-1", t.item.says),
+  ])
+  body
+}
+
+pub func helpView() -> Item {
+  el("div#help.w-96.shrink-0.border-l.border-stone-200.bg-stone-50.overflow-auto.flex.flex-col", [
+    el("div.flex.items-start.justify-between.px-4.pt-4.pb-3.border-b.border-stone-200.bg-white", [
+      el("div.flex.flex-col", [
+        span("div.font-bold.text-stone-800", "Help"),
+        span("div.text-xs.text-stone-500", "One calculation per line; the result appears after it. Click a blue snippet to add it to your sheet."),
+      ]),
+      span("button.bare.text-stone-400.hover:text-stone-800.px-2.text-xl", "×").on("help").tip("Close"),
+    ]),
+    el("div.flex.flex-col.gap-2.px-4.pt-4", [span("div.text-xs.font-bold.text-stone-500", "EXAMPLES")].concat(examples.enumerate().map(x =>
+      el("div.flex.flex-col.gap-2.rounded-lg.border.border-stone-200.bg-white.p-3", [
+        el("div.flex.flex-col", [
+          span("div.text-sm.font-semibold.text-stone-800", x.item.name),
+          span("div.text-xs.text-stone-500", x.item.about),
+        ]),
+        el("div.flex.gap-2", [
+          span("button.bare.text-xs.font-semibold.px-3.py-1.rounded-md.bg-indigo-600.text-white.hover:bg-indigo-700", "Add to sheet").on("add ${x.index}").tip("Add after your lines"),
+          span("button.bare.text-xs.px-3.py-1.rounded-md.border.border-stone-300.text-stone-600.hover:bg-stone-100", "Replace sheet").on("open ${x.index}").tip("Replace all your lines (Cmd+Z brings them back)"),
+        ]),
+      ])))),
+    el("div.flex.flex-col.px-4.pb-6", Array.zip(sections, numbered()).map(z =>
+      el("div.flex.flex-col.gap-2.pt-5", [span("div.text-xs.font-bold.text-stone-500", z.left.title.upper())].concat(z.right.map(tipView))))),
+  ])
+}

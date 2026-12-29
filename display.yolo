@@ -1,0 +1,73 @@
+// How a line's value is shown after it: a number, a vector in a line, a matrix as a grid,
+// a tensor of three axes as its matrices side by side.
+import std/ui/item.{Item, el, span}
+import tensor.{Tensor, shapeText}
+import number.{show}
+
+// The colours of a result: of a calculation, or of a named constant.
+pub struct Tone {
+  plaque: String
+  frame: String
+}
+
+pub let computed = Tone("bg-emerald-50 text-emerald-800", "border-emerald-400")
+pub let named = Tone("bg-indigo-50 text-indigo-700", "border-indigo-400")
+
+let most = 10
+let mostInLine = 16
+
+// Whether a value takes more than one line: it is shown under its line, not after it.
+pub func tall(t: Tensor) -> Bool { t.rank() == 2 || t.rank() == 3 }
+
+pub func shown(t: Tensor, tone: Tone) -> Item {
+  match t.rank() {
+    0 => plaque("= ${show(t.first())}", tone)
+    1 => el("div.flex.items-center.gap-2", [plaque("= ${inLine(t.data)}", tone), size(t)])
+    2 => el("div.flex.items-center.gap-2.py-1", [span("span.font-mono.text-sm.text-stone-400", "="), matrix(t.shape.get(0), t.shape.get(1), t.data, tone), size(t)])
+    3 => {
+      let rows = t.shape.get(1)
+      let cols = t.shape.get(2)
+      let k = rows * cols
+      let slices = Array.generate(t.shape.get(0).min(4), i => el("div.flex.flex-col.items-center", [
+        span("div.text-xs.text-stone-400.font-mono", "[${i}, :, :]"),
+        matrix(rows, cols, t.data.slice(i * k, i * k + k), tone),
+      ]))
+      let more = if t.shape.get(0) > 4 { [span("span.text-stone-400", "… ${t.shape.get(0) - 4} more")] } else { [] }
+      el("div.flex.items-center.gap-3.py-1.flex-wrap", [span("span.font-mono.text-sm.text-stone-400", "=")].concat(slices).concat(more).append(size(t)))
+    }
+    _ => el("div.flex.items-center.gap-2", [plaque("= ${inLine(t.data)}", tone), size(t)])
+  }
+}
+
+func plaque(words: String, tone: Tone) -> Item {
+  span("span.px-2.rounded-md.font-mono.text-sm.font-semibold.whitespace-nowrap", words).cls(tone.plaque)
+}
+
+func size(t: Tensor) -> Item { span("span.text-xs.text-stone-400.whitespace-nowrap", shapeText(t.shape)) }
+
+func inLine(xs: Array<Float>) -> String {
+  if xs.size() <= mostInLine {
+    "[${xs.map(show).join(", ")}]"
+  } else {
+    "[${xs.slice(0, mostInLine - 2).map(show).join(", ")}, …, ${show(xs.get(xs.size() - 1))}]"
+  }
+}
+
+// A matrix as a grid between brackets; past ten rows or columns a ⋯ stands for the rest.
+func matrix(rows: Int, cols: Int, data: Array<Float>, tone: Tone) -> Item {
+  let r = rows.min(most)
+  let c = cols.min(most)
+  let shownCols = c + (if cols > most { 1 } else { 0 })
+  let! cells: Array<Item> = []
+  for let i in 0..r {
+    for let j in 0..c { cells.append!(span("div.text-right", show(data.get(i * cols + j)))) }
+    if cols > most { cells.append!(span("div.text-stone-400", "⋯")) }
+  }
+  if rows > most {
+    for let j in 0..shownCols { cells.append!(span("div.text-right.text-stone-400", "⋮")) }
+  }
+  el("div.grid.gap-x-3.px-2.font-mono.text-sm.font-semibold.border-l-2.border-r-2.rounded-md", cells)
+    .cls(tone.frame)
+    .cls(tone.plaque)
+    .css("grid-template-columns: repeat(${shownCols}, auto); line-height: 22px")
+}
