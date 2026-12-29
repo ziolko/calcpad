@@ -8,15 +8,16 @@ A calculator notepad: write one calculation per line and see its result right af
 
 Calc Pad is a tool for **[YOLO!](https://github.com/ziolko/yolo)** and is written in its language. It needs YOLO! to run: it is not a standalone program.
 
-## Running it
+## Adding it to YOLO!
+
+YOLO! adds tools straight from a Git repository:
 
 1. Install and start YOLO! from https://github.com/ziolko/yolo.
-2. Put this folder where YOLO! keeps its tools (each tool is a folder of its own, e.g. `~/Tools/calc-pad`).
-3. Open **Calc Pad** from YOLO!'s list of tools.
+2. Click **New tool** in the list of tools.
+3. Under **Add a tool from Git**, paste the address of this repository and click **Fetch**.
+4. Look over the files YOLO! shows you, then click **Add**.
 
-Your sheet is saved in the tool's own storage and comes back the next time you open it.
-
-To check the code without running it: `build/jit/jit check main.yolo` from this folder, with `build/jit/jit` from the YOLO! repository.
+Calc Pad then appears in your list of tools. Your sheet is saved in the tool's own storage and comes back the next time you open it.
 
 ## What you can write
 
@@ -65,3 +66,5 @@ The **Help & examples** button opens a panel with the syntax, the keys and ready
 | `display.yolo` | how results are shown: plaques, matrix grids |
 | `chart.yolo`, `plotview.yolo` | charts: the data, and drawing 2D (canvas) and 3D (SVG) |
 | `help.yolo` | the help panel and the examples |
+
+To check the code without running it, use `build/jit/jit check main.yolo` from the tool's folder, with `build/jit/jit` from the YOLO! repository.
